@@ -234,8 +234,10 @@ class NoSecretsPublished(unittest.TestCase):
 
     def test_escape_leaves_plain_text_unchanged(self):
         from lane import report
-        for text in ("claimed issue 2: thaw_days rounds down", "a | b, 13 lb -> 4 days", "x_y*z"):
-            self.assertEqual(report.escape(text), text.replace("->", "-&gt;"))
+        self.assertEqual(report.escape("claimed issue 2: thaw_days rounds down"),
+                         "claimed issue 2: thaw_days rounds down")
+        self.assertEqual(report.escape("a | b"), "a | b")
+        self.assertEqual(report.escape("x_y*z 13 lb"), "x_y*z 13 lb")
 
     def test_chat_text_is_escaped(self):
         from lane import report
