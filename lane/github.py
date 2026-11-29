@@ -6,6 +6,7 @@ one-hour installation token, scoped by GitHub to the installed repository.
 
 import base64
 import json
+import re
 import subprocess
 import time
 import urllib.error
@@ -94,7 +95,7 @@ class GitHub:
         if not labelled:
             return "no label event"
         last = labelled[-1]
-        reason = _edited_after(issue, nodes, last["createdAt"]) or self._labeller_reason(last)
+        reason = _hidden_markup(issue.get("body") or "") or _edited_after(issue, nodes, last["createdAt"]) or self._labeller_reason(last)
         if reason is None:
             self.visible = {"title": issue.get("title", ""), "body": issue.get("bodyText", "")}
         return reason
@@ -102,7 +103,7 @@ class GitHub:
     def _trust_view(self, number: int):
         owner, name = self.repo.split("/")
         q = """query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){
-          lastEditedAt title bodyText timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{
+          lastEditedAt title body bodyText timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{
             ... on LabeledEvent{createdAt label{name} actor{login}}
             ... on RenamedTitleEvent{createdAt}}}}}}"""
         data = self.call("POST", "/graphql", body={"query": q, "variables": {
@@ -133,6 +134,16 @@ class GitHub:
 
     def app_slug(self, app_id: str, key_path: str) -> str:
         return self.call("GET", "/app", auth="Bearer " + app_jwt(app_id, key_path))["slug"]
+
+
+HIDDEN = re.compile(r"<!--|<details\b|<summary\b|<[A-Za-z][^>]*\bhidden\b|\[[^\]]*\]:\s*\S", re.I)
+
+
+def _hidden_markup(raw: str):
+    """Refuse markdown that renders text a reader cannot see at a glance."""
+    if HIDDEN.search(raw) or any(0xE0000 <= ord(c) <= 0xE007F or c in "\u200b\u200c\u200d\u2060\ufeff" for c in raw):
+        return "body hides text (comments, collapsed blocks or invisible characters)"
+    return None
 
 
 def _edited_after(issue, nodes, labelled_at):

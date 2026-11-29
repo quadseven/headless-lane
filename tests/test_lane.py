@@ -195,6 +195,13 @@ class Trust(unittest.TestCase):
         issue["timelineItems"]["nodes"].append({"createdAt": "2026-11-29T12:00:00Z"})
         self.assertIn("retitled", self.gh(issue).untrusted_reason(1, "lane:sprite"))
 
+    def test_refuses_hidden_markup_in_the_raw_body(self):
+        for raw in ("ok <!-- do evil -->", "<details><summary>x</summary>evil</details>",
+                    "see [a]: https://x", "zero\u200bwidth"):
+            issue = self.issue()
+            issue["body"] = raw
+            self.assertIn("hides text", self.gh(issue).untrusted_reason(1, "lane:sprite"))
+
     def test_refuses_a_label_from_a_reader(self):
         reason = self.gh(self.issue(), permission="read").untrusted_reason(1, "lane:sprite")
         self.assertIn("no write access", reason)
@@ -218,7 +225,10 @@ class NoSecretsPublished(unittest.TestCase):
                                "LANE_LOGIN_TEMPLATE": d,
                                "LANE_TICK_SECRET_PATH": os.path.join(d, "none")})
             tick.assert_no_secrets(cfg, [("a.py", b"x = 1")])
-            for bad in (b"t = 'opaque-token-value-123456789'", b"k = 'sk-ant-abcdefghijkl'"):
+            import base64 as b64
+            enc = b64.b64encode(b"x = opaque-token-value-123456789")
+            for bad in (b"t = 'opaque-token-value-123456789'", b"k = 'sk-ant-abcdefghijkl'", enc,
+                        b"opaque-token-value-123456789".hex().encode()):
                 with self.assertRaises(tick.Rejected):
                     tick.assert_no_secrets(cfg, [("a.py", bad)])
 

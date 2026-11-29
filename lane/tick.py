@@ -338,7 +338,10 @@ def secret_needles(cfg):
             elif isinstance(v, list):
                 stack.extend(v)
             elif isinstance(v, str) and len(v) >= 20:
-                needles.append(v.encode())
+                raw = v.encode()
+                needles += [raw, raw.hex().encode()]
+                for off in range(3):  # base64 of the token at each alignment
+                    needles.append(base64.b64encode(raw[off:])[4:-4])
     except (OSError, ValueError):
         pass
     for path in (cfg.tick_secret_path,):
@@ -442,7 +445,10 @@ def run_agent(cfg, agent_dir, issue, timeout):
     rebuild_agent_home(cfg)
     prompt = PROMPT.format(number=issue["number"], title=visible(issue["title"])[:200],
                            body=visible(issue.get("body"))[:4000], check=cfg.check_cmd)
-    out = as_agent(cfg, "exec " + cfg.agent_cmd, agent_dir, timeout, stdin=prompt)
+    home = os.path.expanduser("~" + cfg.agent_user) if cfg.agent_user else os.path.expanduser("~")
+    deny = ",".join(f"'{t}(/{home}/**)'" for t in ("Read", "Edit", "Write", "Glob", "Grep"))
+    out = as_agent(cfg, "exec " + cfg.agent_cmd + " --disallowedTools " + deny, agent_dir,
+                   timeout, stdin=prompt)
     keep_refreshed_login(cfg)
     wipe_agent_home(cfg)  # the checks that follow run agent code; no login on disk for them
     if out.returncode != 0:
