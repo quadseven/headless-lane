@@ -1,0 +1,20 @@
+# The lane's alarm clock. The Sprite sleeps between ticks; this wakes it.
+# Off unless the repository variable LANE_ENABLED is "true".
+name: tick
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  tick:
+    if: vars.LANE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Knock on the Sprite
+        env:
+          TICK_URL: ${{ vars.LANE_TICK_URL }}
+          TICK_SECRET: ${{ secrets.LANE_TICK_SECRET }}
+        run: |
+          curl -fsS --retry 3 --retry-delay 5 -X POST -H "X-Tick-Secret: $TICK_SECRET" "$TICK_URL/tick"
