@@ -1,0 +1,10 @@
+{
+  "name": "headless-lane",
+  "url": "https://github.com/quadseven/headless-lane",
+  "description": "A coding-agent worker lane on a Fly.io Sprite. Claims one labelled issue per tick, works it test-first, opens a pull request. Never merges.",
+  "public": false,
+  "redirect_url": "https://github.com/quadseven/headless-lane",
+  "hook_attributes": {"url": "https://github.com/quadseven/headless-lane", "active": false},
+  "default_permissions": {"contents": "write", "issues": "write", "pull_requests": "write", "metadata": "read"},
+  "default_events": []
+}

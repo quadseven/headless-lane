@@ -1,0 +1,141 @@
+"""The lane's own GitHub identity: a GitHub App installed on one repository.
+
+The App key never leaves the lane's persistent volume. Each tick mints a
+one-hour installation token, scoped by GitHub to the installed repository.
+"""
+
+import base64
+import json
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def app_jwt(app_id: str, key_path: str, now=None) -> str:
+    """An RS256 JWT for the App, signed with openssl (no third-party crypto)."""
+    now = int(time.time() if now is None else now)
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    claims = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}).encode())
+    signing_input = (header + "." + claims).encode()
+    sig = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", key_path, "-binary"],
+        input=signing_input, capture_output=True, check=True,
+    ).stdout
+    return header + "." + claims + "." + _b64url(sig)
+
+
+class GitHub:
+    def __init__(self, api: str, repo: str, token: str = "", opener=None):
+        self.api = api.rstrip("/")
+        self.repo = repo
+        self.token = token
+        self._open = opener or urllib.request.urlopen
+
+    def call(self, method: str, path: str, body=None, auth: str = ""):
+        url = path if path.startswith("http") else self.api + path
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        req.add_header("User-Agent", "headless-lane")
+        req.add_header("Authorization", auth or ("Bearer " + self.token))
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with self._open(req, timeout=30) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode(errors="replace")[:300]
+            raise RuntimeError(f"GitHub {method} {path} -> {err.code}: {detail}") from None
+        return json.loads(raw) if raw else None
+
+    def mint(self, app_id: str, installation_id: str, key_path: str) -> str:
+        jwt = app_jwt(app_id, key_path)
+        out = self.call("POST", f"/app/installations/{installation_id}/access_tokens",
+                        body={}, auth="Bearer " + jwt)
+        self.token = out["token"]
+        return self.token
+
+    # -- the few calls the lane needs, all inside self.repo --
+
+    def queue(self, label: str, claimed_label: str):
+        """Open issues carrying the lane label and not yet claimed, oldest first."""
+        issues = self.call("GET", f"/repos/{self.repo}/issues?state=open&labels={label}"
+                                  "&sort=created&direction=asc&per_page=50") or []
+        return pick_unclaimed(issues, claimed_label)
+
+    def claim(self, number: int, claimed_label: str, note: str):
+        self.call("POST", f"/repos/{self.repo}/issues/{number}/labels",
+                  body={"labels": [claimed_label]})
+        self.call("POST", f"/repos/{self.repo}/issues/{number}/comments", body={"body": note})
+
+    def comment(self, number: int, note: str):
+        self.call("POST", f"/repos/{self.repo}/issues/{number}/comments", body={"body": note})
+
+    def untrusted_reason(self, number: int, label: str):
+        """None if a writer applied the lane label after the issue's last edit.
+
+        Anyone can open an issue on a public repository; only someone with
+        write access can label it. An edit after labelling voids the label.
+        """
+        owner, name = self.repo.split("/")
+        q = """query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){
+          lastEditedAt timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{
+            ... on LabeledEvent{createdAt label{name} actor{login}}
+            ... on RenamedTitleEvent{createdAt}}}}}}"""
+        data = self.call("POST", "/graphql", body={"query": q, "variables": {
+            "o": owner, "n": name, "i": number}})
+        issue = (((data or {}).get("data") or {}).get("repository") or {}).get("issue")
+        if not issue:
+            return "issue not readable"
+        events = [e for e in issue["timelineItems"]["nodes"]
+                  if e and (e.get("label") or {}).get("name") == label]
+        if not events:
+            return "no label event"
+        last = events[-1]
+        if issue.get("lastEditedAt") and issue["lastEditedAt"] >= last["createdAt"]:
+            return "edited after it was labelled"
+        renames = [e["createdAt"] for e in issue["timelineItems"]["nodes"]
+                   if e and "label" not in e and e.get("createdAt")]
+        if any(r >= last["createdAt"] for r in renames):
+            return "retitled after it was labelled"
+        actor = (last.get("actor") or {}).get("login", "")
+        if not actor:
+            return "label applied by an unknown actor"
+        perm = self.call("GET", f"/repos/{self.repo}/collaborators/{actor}/permission")
+        if (perm or {}).get("permission") not in ("admin", "maintain", "write"):
+            return f"labelled by {actor}, who has no write access"
+        return None
+
+    def default_branch(self) -> str:
+        return self.call("GET", f"/repos/{self.repo}")["default_branch"]
+
+    def open_pr(self, head: str, base: str, title: str, body: str):
+        return self.call("POST", f"/repos/{self.repo}/pulls",
+                         body={"head": head, "base": base, "title": title, "body": body})
+
+    def bot_identity(self, app_slug: str):
+        """Name and noreply email GitHub attributes to the App's bot user."""
+        user = self.call("GET", f"/users/{app_slug}%5Bbot%5D")
+        name = f"{app_slug}[bot]"
+        return name, f"{user['id']}+{name}@users.noreply.github.com"
+
+    def app_slug(self, app_id: str, key_path: str) -> str:
+        return self.call("GET", "/app", auth="Bearer " + app_jwt(app_id, key_path))["slug"]
+
+
+def pick_unclaimed(issues, claimed_label: str):
+    out = []
+    for issue in issues:
+        if "pull_request" in issue:
+            continue
+        names = {lab["name"] for lab in issue.get("labels", [])}
+        if claimed_label in names:
+            continue
+        out.append(issue)
+    return out

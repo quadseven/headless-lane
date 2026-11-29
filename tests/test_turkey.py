@@ -1,0 +1,21 @@
+import unittest
+
+from kitchen import turkey
+
+
+class ThawDays(unittest.TestCase):
+    def test_whole_multiples_of_four(self):
+        self.assertEqual(turkey.thaw_days(12), 3)
+        self.assertEqual(turkey.thaw_days(16), 4)
+
+    def test_rejects_weightless_turkey(self):
+        with self.assertRaises(ValueError):
+            turkey.thaw_days(0)
+
+
+class RoastMinutes(unittest.TestCase):
+    def test_unstuffed(self):
+        self.assertEqual(turkey.roast_minutes(12), 156)
+
+    def test_stuffed(self):
+        self.assertEqual(turkey.roast_minutes(12, stuffed=True), 180)

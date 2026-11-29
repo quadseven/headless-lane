@@ -1,0 +1,44 @@
+#!/bin/sh
+# Installs the lane on a Sprite. Run as the Sprite's admin user from the repo root:
+#   sudo LANE_REPO=owner/name LANE_APP_ID=... LANE_INSTALLATION_ID=... \
+#        LANE_REPORT_URL=... sh deploy/setup.sh
+# Expects the App key at /var/lib/headless-lane/app.pem (root, 0600) and Claude
+# Code signed in for the agent user. Prints nothing secret.
+set -eu
+: "${LANE_REPO:?}" "${LANE_APP_ID:?}" "${LANE_INSTALLATION_ID:?}"
+AGENT_USER="${LANE_AGENT_USER:-lane-agent}"
+STATE=/var/lib/headless-lane
+APP=/opt/headless-lane
+
+id "$AGENT_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$AGENT_USER"
+# No way for the agent user to leave anything running after its turn.
+for f in /etc/cron.deny /etc/at.deny; do grep -qx "$AGENT_USER" "$f" 2>/dev/null || echo "$AGENT_USER" >> "$f"; done
+crontab -r -u "$AGENT_USER" 2>/dev/null || true
+# The agent's Claude login, kept root-owned; each ticket gets a fresh home with a copy.
+install -d -m 700 "$STATE/agent-login" "$STATE/agent-login/.claude"
+AH=$(getent passwd "$AGENT_USER" | cut -d: -f6)
+[ -s "$STATE/agent-login/.claude/.credentials.json" ] || install -m 600 "$AH/.claude/.credentials.json" "$STATE/agent-login/.claude/.credentials.json"
+[ -s "$STATE/agent-login/.claude.json" ] || { [ -f "$AH/.claude.json" ] && install -m 600 "$AH/.claude.json" "$STATE/agent-login/.claude.json"; } || true
+rm -rf "$APP"; install -d -m 755 "$APP"
+cp -R lane "$APP/lane"
+cp -R deploy "$APP/deploy"
+umask 077
+cat > /etc/headless-lane.env <<ENV
+LANE_REPO=$LANE_REPO
+LANE_APP_ID=$LANE_APP_ID
+LANE_INSTALLATION_ID=$LANE_INSTALLATION_ID
+LANE_REPORT_URL=${LANE_REPORT_URL:-}
+LANE_AGENT_USER=$AGENT_USER
+LANE_WORKDIR=$STATE/work
+LANE_SANDBOX=/var/lib/headless-lane-sandbox
+LANE_MAX_MINUTES=${LANE_MAX_MINUTES:-15}
+ENV
+umask 022
+cat > "$APP/run.sh" <<'RUN'
+#!/bin/sh
+set -a; . /etc/headless-lane.env; set +a
+cd /opt/headless-lane
+exec python3 -m "${1:-lane.server}"
+RUN
+chmod 755 "$APP/run.sh"
+echo "installed for $LANE_REPO as agent user $AGENT_USER"
