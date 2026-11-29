@@ -48,7 +48,10 @@ def hold(name="headless-lane"):
         cmd = ["curl", "-s", "--unix-socket", SOCK, "-X", method, "http://sprite" + path]
         if body is not None:
             cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-        subprocess.run(cmd, capture_output=True, timeout=10)
+        try:  # the hold is a courtesy: a slow Sprite API never fails a tick
+            subprocess.run(cmd, capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            print(f"sprite task {method} {path}: {err!r}", file=sys.stderr)
 
     api("POST", "/v1/tasks", {"name": name, "expire": "5m"})
 
@@ -165,7 +168,6 @@ def diff_trees(agent_dir, work):
     agent leaves behind can steer the lane's own git.
     """
     changed, seen = [], set()
-    top_dev = os.lstat(agent_dir).st_dev
     for root, dirs, files in os.walk(agent_dir):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         for name in dirs + files:
@@ -179,7 +181,9 @@ def diff_trees(agent_dir, work):
             full = os.path.join(root, name)
             rel = os.path.relpath(full, agent_dir)
             st = os.lstat(full)
-            if not os.path.isfile(full) or st.st_nlink > 1 or st.st_dev != top_dev:
+            # No st_dev test: an overlay root (a Sprite) gives copied files
+            # a different device from their directory.
+            if not os.path.isfile(full) or st.st_nlink > 1:
                 raise Rejected("the agent left a special, linked or foreign file: " + rel)
             if name.endswith((".pyc", ".pyo")):
                 continue

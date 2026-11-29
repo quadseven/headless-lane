@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 
 from lane import config, prbody, server, tick
 from lane.github import app_jwt, pick_unclaimed
@@ -242,6 +243,18 @@ class NoSecretsPublished(unittest.TestCase):
     def test_chat_text_is_escaped(self):
         from lane import report
         self.assertEqual(report.escape("<@here> & <!channel>"), "&lt;@\u200bhere&gt; &amp; &lt;!channel&gt;")
+
+
+class SpriteHold(unittest.TestCase):
+    def test_a_slow_sprite_api_never_fails_the_tick(self):
+        # The release call timed out after a finished ticket and the tick
+        # reported a crash; the hold is a courtesy, so it is only logged.
+        slow = subprocess.TimeoutExpired(["curl"], 30)
+        with unittest.mock.patch.object(tick.os.path, "exists", return_value=True), \
+                unittest.mock.patch.object(tick.subprocess, "run", side_effect=slow):
+            with tick.hold("test-hold"):
+                done = True
+        self.assertTrue(done)
 
 
 class TickSecret(unittest.TestCase):
