@@ -391,6 +391,20 @@ def wipe_agent_home(cfg):
     subprocess.run(["chown", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home], check=True)
 
 
+def _is_newer_same_login(data: bytes, template_path: str) -> bool:
+    """Same file shape and plan as the template, with a later expiry."""
+    try:
+        new = json.loads(data)
+        with open(template_path, "rb") as fh:
+            old = json.loads(fh.read())
+        n, o = new.get("claudeAiOauth") or {}, old.get("claudeAiOauth") or {}
+        return (set(new) == set(old) and set(n) == set(o)
+                and n.get("subscriptionType") == o.get("subscriptionType")
+                and int(n.get("expiresAt") or 0) > int(o.get("expiresAt") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def keep_refreshed_login(cfg):
     """Carry a refreshed OAuth login back to the template, if it is plausibly one.
 
@@ -405,17 +419,7 @@ def keep_refreshed_login(cfg):
     if out.returncode != 0 or not data or len(data) > 65536:
         return
     dst = os.path.join(cfg.login_template, ".claude/.credentials.json")
-    try:
-        new = json.loads(data)
-        with open(dst, "rb") as fh:
-            old = json.loads(fh.read())
-        n, o = new.get("claudeAiOauth") or {}, old.get("claudeAiOauth") or {}
-        same_shape = set(new) == set(old) and set(n) == set(o)
-        same_plan = n.get("subscriptionType") == o.get("subscriptionType")
-        newer = int(n.get("expiresAt") or 0) > int(o.get("expiresAt") or 0)
-        if not (same_shape and same_plan and newer):
-            return
-    except (OSError, ValueError, TypeError, AttributeError):
+    if not _is_newer_same_login(data, dst):
         return
     tmp = dst + ".new"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
