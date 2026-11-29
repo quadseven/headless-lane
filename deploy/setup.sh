@@ -10,6 +10,12 @@ AGENT_USER="${LANE_AGENT_USER:-lane-agent}"
 STATE=/var/lib/headless-lane
 APP=/opt/headless-lane
 
+install -d -m 700 "$STATE" "$STATE/work"
+install -d -m 755 /var/lib/headless-lane-sandbox
+[ -s "$STATE/app.pem" ] || { echo "put the App key at $STATE/app.pem first" >&2; exit 1; }
+chmod 600 "$STATE/app.pem"
+[ -s "$STATE/tick-secret" ] || (umask 077; openssl rand -hex 24 > "$STATE/tick-secret")
+
 id "$AGENT_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$AGENT_USER"
 # No way for the agent user to leave anything running after its turn.
 for f in /etc/cron.deny /etc/at.deny; do grep -qx "$AGENT_USER" "$f" 2>/dev/null || echo "$AGENT_USER" >> "$f"; done
