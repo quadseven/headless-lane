@@ -222,6 +222,11 @@ class NoSecretsPublished(unittest.TestCase):
                 with self.assertRaises(tick.Rejected):
                     tick.assert_no_secrets(cfg, [("a.py", bad)])
 
+    def test_plain_chat_text_is_unchanged(self):
+        from lane import report
+        for text in ("claimed issue 2: thaw_days rounds down", "a | b, 13 lb -> 4 days", "x_y*z"):
+            self.assertEqual(report.escape(text), text.replace("->", "-&gt;"))
+
     def test_chat_text_is_escaped(self):
         from lane import report
         self.assertEqual(report.escape("<@here> & <!channel>"), "&lt;@\u200bhere&gt; &amp; &lt;!channel&gt;")

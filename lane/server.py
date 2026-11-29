@@ -84,7 +84,8 @@ def make_handler(cfg):
 def main():
     cfg = config_mod.load()
     port = int(os.environ.get("LANE_PORT", "8080"))
-    ThreadingHTTPServer(("0.0.0.0", port), make_handler(cfg)).serve_forever()
+    host = os.environ.get("LANE_HOST", "127.0.0.1")  # the Sprite proxy reaches loopback
+    ThreadingHTTPServer((host, port), make_handler(cfg)).serve_forever()
 
 
 if __name__ == "__main__":

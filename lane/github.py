@@ -38,8 +38,10 @@ class GitHub:
 
     def call(self, method: str, path: str, body=None, auth: str = ""):
         url = path if path.startswith("http") else self.api + path
+        if not url.startswith("https://"):
+            raise ValueError("GitHub calls go over https only")
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(url, data=data, method=method)
+        req = urllib.request.Request(url, data=data, method=method)  # noqa: S310 - https enforced above
         req.add_header("Accept", "application/vnd.github+json")
         req.add_header("X-GitHub-Api-Version", "2022-11-28")
         req.add_header("User-Agent", "headless-lane")
@@ -82,7 +84,22 @@ class GitHub:
 
         Anyone can open an issue on a public repository; only someone with
         write access can label it. An edit after labelling voids the label.
+        On success, self.visible holds GitHub's rendered title and body.
         """
+        issue = self._trust_view(number)
+        if not issue:
+            return "issue not readable"
+        nodes = [e for e in issue["timelineItems"]["nodes"] if e]
+        labelled = [e for e in nodes if (e.get("label") or {}).get("name") == label]
+        if not labelled:
+            return "no label event"
+        last = labelled[-1]
+        reason = _edited_after(issue, nodes, last["createdAt"]) or self._labeller_reason(last)
+        if reason is None:
+            self.visible = {"title": issue.get("title", ""), "body": issue.get("bodyText", "")}
+        return reason
+
+    def _trust_view(self, number: int):
         owner, name = self.repo.split("/")
         q = """query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){
           lastEditedAt title bodyText timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{
@@ -90,27 +107,15 @@ class GitHub:
             ... on RenamedTitleEvent{createdAt}}}}}}"""
         data = self.call("POST", "/graphql", body={"query": q, "variables": {
             "o": owner, "n": name, "i": number}})
-        issue = (((data or {}).get("data") or {}).get("repository") or {}).get("issue")
-        if not issue:
-            return "issue not readable"
-        events = [e for e in issue["timelineItems"]["nodes"]
-                  if e and (e.get("label") or {}).get("name") == label]
-        if not events:
-            return "no label event"
-        last = events[-1]
-        if issue.get("lastEditedAt") and issue["lastEditedAt"] >= last["createdAt"]:
-            return "edited after it was labelled"
-        renames = [e["createdAt"] for e in issue["timelineItems"]["nodes"]
-                   if e and "label" not in e and e.get("createdAt")]
-        if any(r >= last["createdAt"] for r in renames):
-            return "retitled after it was labelled"
-        actor = (last.get("actor") or {}).get("login", "")
+        return (((data or {}).get("data") or {}).get("repository") or {}).get("issue")
+
+    def _labeller_reason(self, event):
+        actor = (event.get("actor") or {}).get("login", "")
         if not actor:
             return "label applied by an unknown actor"
         perm = self.call("GET", f"/repos/{self.repo}/collaborators/{actor}/permission")
         if (perm or {}).get("permission") not in ("admin", "maintain", "write"):
             return f"labelled by {actor}, who has no write access"
-        self.visible = {"title": issue.get("title", ""), "body": issue.get("bodyText", "")}
         return None
 
     def default_branch(self) -> str:
@@ -128,6 +133,15 @@ class GitHub:
 
     def app_slug(self, app_id: str, key_path: str) -> str:
         return self.call("GET", "/app", auth="Bearer " + app_jwt(app_id, key_path))["slug"]
+
+
+def _edited_after(issue, nodes, labelled_at):
+    """Fail closed: an edit or rename at or after the label time voids it."""
+    if issue.get("lastEditedAt") and issue["lastEditedAt"] >= labelled_at:
+        return "edited after it was labelled"
+    if any("label" not in e and e.get("createdAt", "") >= labelled_at for e in nodes):
+        return "retitled after it was labelled"
+    return None
 
 
 def pick_unclaimed(issues, claimed_label: str):

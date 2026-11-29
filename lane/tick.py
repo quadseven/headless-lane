@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -89,7 +90,7 @@ def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
                    'mount -t tmpfs -o size=1m,mode=755 tmpfs /.sprite && exec "$@"',
                    "agent", *cmd]
     else:  # tests and single-user installs
-        cmd = ["env", "-i", f"HOME={os.environ.get('HOME', '/tmp')}",
+        cmd = ["env", "-i", f"HOME={os.environ.get('HOME') or tempfile.gettempdir()}",
                f"PATH={os.environ.get('PATH', '/usr/bin:/bin')}", "bash", "-c", inner]
     try:
         return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
