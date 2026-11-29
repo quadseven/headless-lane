@@ -65,7 +65,7 @@ def hold(name="headless-lane"):
 
 # -- running things as the agent user ------------------------------------------
 
-def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None):
+def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
     """Run a shell command as the unprivileged agent user, scrubbed environment.
 
     Used for the coding agent AND for the checks, since the checks execute
@@ -79,6 +79,8 @@ def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None):
                "PATH=/usr/local/bin:/usr/bin:/bin", "TERM=dumb", "bash", "-c", inner]
         if os.geteuid() != 0:
             raise Rejected("an agent user needs the lane to run as root (to hide the socket)")
+        if offline:
+            cmd = ["unshare", "--net", *cmd]  # checks run agent-written code: no network
         if os.path.exists(SOCK):
             # The Sprite management socket is world-writable on a read-only
             # mount; give the agent a private mount table where it is gone.
@@ -270,7 +272,7 @@ def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout):
                 subprocess.run(["chown", "-R", cfg.agent_user, tree], check=True)
             check = ("export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1; "
                      + cfg.check_cmd)
-            return as_agent(cfg, check, tree, timeout)
+            return as_agent(cfg, check, tree, timeout, offline=True)
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
@@ -339,6 +341,15 @@ def rebuild_agent_home(cfg):
     subprocess.run(["chown", "-R", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home], check=True)
 
 
+def wipe_agent_home(cfg):
+    if not cfg.agent_user:
+        return
+    home = os.path.expanduser("~" + cfg.agent_user)
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home, mode=0o700)
+    subprocess.run(["chown", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home], check=True)
+
+
 def keep_refreshed_login(cfg):
     """Carry a refreshed OAuth login back to the template, if it is plausibly one.
 
@@ -395,6 +406,7 @@ def run_agent(cfg, agent_dir, issue, timeout):
                            body=visible(issue.get("body"))[:4000], check=cfg.check_cmd)
     out = as_agent(cfg, "exec " + cfg.agent_cmd, agent_dir, timeout, stdin=prompt)
     keep_refreshed_login(cfg)
+    wipe_agent_home(cfg)  # the checks that follow run agent code; no login on disk for them
     if out.returncode != 0:
         print((out.stderr or out.stdout)[-1500:], file=sys.stderr)
         raise Rejected(f"agent exited {out.returncode} (log kept on the lane)")
@@ -503,6 +515,8 @@ def tick(cfg=None):
         if late is not None:
             print(f"skipping #{issue['number']}: {late}", file=sys.stderr)
             return "idle"
+        # The agent reads GitHub's own rendered text, i.e. what the labeller saw.
+        issue = dict(issue, title=gh.visible["title"], body=gh.visible["body"])
         try:
             work_one(cfg, gh, issue, deadline)
             return "pr"

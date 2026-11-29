@@ -17,8 +17,14 @@ crontab -r -u "$AGENT_USER" 2>/dev/null || true
 # The agent's Claude login, kept root-owned; each ticket gets a fresh home with a copy.
 install -d -m 700 "$STATE/agent-login" "$STATE/agent-login/.claude"
 AH=$(getent passwd "$AGENT_USER" | cut -d: -f6)
-[ -s "$STATE/agent-login/.claude/.credentials.json" ] || install -m 600 "$AH/.claude/.credentials.json" "$STATE/agent-login/.claude/.credentials.json"
-[ -s "$STATE/agent-login/.claude.json" ] || { [ -f "$AH/.claude.json" ] && install -m 600 "$AH/.claude.json" "$STATE/agent-login/.claude.json"; } || true
+# Read the login AS the agent user, so root never follows a path it controls.
+for f in .claude/.credentials.json .claude.json; do
+  [ -s "$STATE/agent-login/$f" ] && continue
+  sudo -n -u "$AGENT_USER" cat -- "$AH/$f" > "$STATE/agent-login/$f.new" 2>/dev/null &&
+    chmod 600 "$STATE/agent-login/$f.new" && mv "$STATE/agent-login/$f.new" "$STATE/agent-login/$f" ||
+    rm -f "$STATE/agent-login/$f.new"
+done
+[ -s "$STATE/agent-login/.claude/.credentials.json" ] || { echo "log the agent user in to Claude first" >&2; exit 1; }
 rm -rf "$APP"; install -d -m 755 "$APP"
 cp -R lane "$APP/lane"
 cp -R deploy "$APP/deploy"

@@ -85,7 +85,7 @@ class GitHub:
         """
         owner, name = self.repo.split("/")
         q = """query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){
-          lastEditedAt timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{
+          lastEditedAt title bodyText timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{
             ... on LabeledEvent{createdAt label{name} actor{login}}
             ... on RenamedTitleEvent{createdAt}}}}}}"""
         data = self.call("POST", "/graphql", body={"query": q, "variables": {
@@ -110,6 +110,7 @@ class GitHub:
         perm = self.call("GET", f"/repos/{self.repo}/collaborators/{actor}/permission")
         if (perm or {}).get("permission") not in ("admin", "maintain", "write"):
             return f"labelled by {actor}, who has no write access"
+        self.visible = {"title": issue.get("title", ""), "body": issue.get("bodyText", "")}
         return None
 
     def default_branch(self) -> str:
