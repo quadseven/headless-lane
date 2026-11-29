@@ -52,7 +52,8 @@ def load(env=None) -> Config:
         agent_cmd=e.get(
             "LANE_AGENT_CMD",
             "claude -p --output-format json --max-turns 40 --permission-mode acceptEdits"
-            " --allowedTools Read,Edit,Write,Glob,Grep --disallowedTools Bash,WebFetch,WebSearch",
+            " --allowedTools Read,Edit,Write,Glob,Grep"
+            " --disallowedTools Bash,WebFetch,WebSearch,'Read(~/**)','Edit(~/**)','Write(~/**)'",
         ),
         agent_user=e.get("LANE_AGENT_USER", ""),
         max_minutes=int(e.get("LANE_MAX_MINUTES", "15")),

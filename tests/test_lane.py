@@ -208,6 +208,25 @@ class VisibleText(unittest.TestCase):
         self.assertEqual(tick.visible("a\U000e0041\U000e0042b<details>x</details> <b>c</b>"), "ab c")
 
 
+class NoSecretsPublished(unittest.TestCase):
+    def test_refuses_the_login_token_and_token_shapes(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, ".claude"))
+            pathlib.Path(d, ".claude/.credentials.json").write_text(
+                '{"claudeAiOauth": {"accessToken": "opaque-token-value-123456789"}}')
+            cfg = config.load({"LANE_REPO": "o/r", "LANE_APP_ID": "1", "LANE_INSTALLATION_ID": "2",
+                               "LANE_LOGIN_TEMPLATE": d,
+                               "LANE_TICK_SECRET_PATH": os.path.join(d, "none")})
+            tick.assert_no_secrets(cfg, [("a.py", b"x = 1")])
+            for bad in (b"t = 'opaque-token-value-123456789'", b"k = 'sk-ant-abcdefghijkl'"):
+                with self.assertRaises(tick.Rejected):
+                    tick.assert_no_secrets(cfg, [("a.py", bad)])
+
+    def test_chat_text_is_escaped(self):
+        from lane import report
+        self.assertEqual(report.escape("<@here> & <!channel>"), "&lt;@\u200bhere&gt; &amp; &lt;!channel&gt;")
+
+
 class TickSecret(unittest.TestCase):
     def test_constant_time_match_and_refusals(self):
         with tempfile.NamedTemporaryFile("w", delete=False) as fh:

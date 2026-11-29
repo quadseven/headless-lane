@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -320,6 +321,40 @@ Rules:
 
 
 LOGIN_FILES = (".claude/.credentials.json", ".claude.json")
+TOKEN_SHAPES = re.compile(rb"sk-ant-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY")
+
+
+def secret_needles(cfg):
+    """Every credential string the lane knows of, as bytes, for a last scan."""
+    needles = []
+    try:
+        with open(os.path.join(cfg.login_template, ".claude/.credentials.json"), "rb") as fh:
+            stack = [json.loads(fh.read())]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, dict):
+                stack.extend(v.values())
+            elif isinstance(v, list):
+                stack.extend(v)
+            elif isinstance(v, str) and len(v) >= 20:
+                needles.append(v.encode())
+    except (OSError, ValueError):
+        pass
+    for path in (cfg.tick_secret_path,):
+        try:
+            with open(path, "rb") as fh:
+                if (t := fh.read().strip()):
+                    needles.append(t)
+        except OSError:
+            pass
+    return needles
+
+
+def assert_no_secrets(cfg, blobs):
+    needles = secret_needles(cfg)
+    for name, data in blobs:
+        if TOKEN_SHAPES.search(data) or any(n in data for n in needles):
+            raise Rejected("a credential-shaped string would be published (" + name + ")")
 
 
 def rebuild_agent_home(cfg):
@@ -429,7 +464,7 @@ def work_one(cfg, gh, issue, deadline):
     gh.claim(n, cfg.claimed_label,
              "Claimed by headless-lane. Working it test-first now; a pull request follows,"
              " and a person merges it.")
-    say("claim", f"claimed #{n} {issue['title']} <{url}>")
+    say("claim", f"claimed #{n} {issue['title']} {url}")
 
     # The lane's clone: root-owned, the only place git ever runs.
     work = os.path.join(cfg.workdir, f"issue-{n}")
@@ -467,6 +502,8 @@ def work_one(cfg, gh, issue, deadline):
     if plan is None:
         raise Rejected("agent gave no PR plan")
     body = prbody.render(n, plan)
+    assert_no_secrets(cfg, [(rel, pathlib.Path(snap, rel).read_bytes()) for rel in changed]
+                      + [("pull request body", body.encode())])
 
     gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)  # fresh token for the push
     slug = gh.app_slug(cfg.app_id, cfg.key_path)

@@ -20,8 +20,14 @@ def line(kind: str, text: str, repo: str = "") -> str:
     return f"{ICONS.get(kind, '•')} **headless-lane**{where}: {text}"
 
 
+def escape(text: str) -> str:
+    """Plain text for chat: no markup, links-by-brackets or mentions from issue titles."""
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace("@", "@\u200b")
+
+
 def send(report_url: str, kind: str, text: str, repo: str = "", opener=None) -> bool:
-    msg = line(kind, text, repo)
+    msg = line(kind, escape(text), repo)
     print(time.strftime("%H:%M:%S"), msg, file=sys.stderr, flush=True)
     if not report_url:
         return False
