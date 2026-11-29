@@ -21,9 +21,9 @@ Built for Fly.io Hacksgiving 2026.
   claim the oldest issue labelled lane:sprite  ->  label lane:claimed + comment
         |
         v
-  Claude Code (own unix user, no token, no key)
-    1. writes a test that reproduces the issue, watches it fail
-    2. makes the smallest fix, watches everything pass
+  Claude Code (own unix user, no token, no key, no shell)
+    1. writes a test that reproduces the issue
+    2. makes the smallest fix
         |
         v
   the lane checks the agent's homework itself
@@ -51,7 +51,10 @@ knows the gateway URL and is recognised by Fly.io's request signature.
 | GitHub token | minted per tick, one hour, this repo only | the lane process, never on disk |
 | Claude login | the agent user's home on the Sprite | Claude Code only |
 
-The coding agent runs as a separate unprivileged user with a scrubbed environment, a
+The coding agent can read and edit files and nothing else: no shell, no web tools.
+It never executes code. Every check runs later, as the same unprivileged user,
+with no network and no Claude login on disk. The agent runs as a separate
+unprivileged user with a scrubbed environment, a
 fresh home for every ticket (only its Claude login is copied in), and a private mount
 table in which the Sprite's management socket does not exist. It cannot read the App
 key, has no sudo, and is never handed a GitHub token. It edits a plain copy of the
