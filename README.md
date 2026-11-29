@@ -103,4 +103,4 @@ python3 -m unittest discover -s tests -t .
 The lane's own tests cover the queue filter, the PR body format, the change-set rules,
 the red-then-green proof against a real git repository, the tick secret, and the App
 JWT signature. `kitchen/` is the small Thanksgiving codebase the starter issues are
-about.
+about; `python3 -m kitchen 12 8` prints a thaw, roast and gravy plan.
