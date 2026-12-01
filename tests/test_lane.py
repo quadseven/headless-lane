@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import pathlib
@@ -8,7 +9,7 @@ import unittest
 import unittest.mock
 
 from lane import config, prbody, server, tick
-from lane.github import app_jwt, pick_unclaimed
+from lane.github import GitHub, app_jwt, pick_unclaimed
 
 PLAN = {
     "why": "A 13 lb turkey needs 4 days, not 3.",
@@ -27,6 +28,27 @@ class Queue(unittest.TestCase):
             {"number": 3, "labels": [{"name": "lane:sprite"}]},
         ]
         self.assertEqual([i["number"] for i in pick_unclaimed(issues, "lane:claimed")], [3])
+
+
+class GitHubCalls(unittest.TestCase):
+    def test_rejects_off_origin_urls_before_opening_a_request(self):
+        opener = unittest.mock.Mock(side_effect=lambda *args, **kwargs: io.BytesIO())
+        gh = GitHub("https://api.example", "o/r", token="test-token", opener=opener)
+        for url in ("https://other.example/repos/o/r", "//other.example/repos/o/r"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                gh.call("GET", url)
+        opener.assert_not_called()
+
+    def test_sends_api_paths_to_the_configured_base(self):
+        for base in ("https://api.example", "https://enterprise.example/api/v3"):
+            with self.subTest(base=base):
+                opener = unittest.mock.Mock(return_value=io.BytesIO(b'{"ok": true}'))
+                gh = GitHub(base + "/", "o/r", token="test-token", opener=opener)
+                self.assertEqual(gh.call("GET", "/repos/o/r?per_page=10"), {"ok": True})
+                opener.assert_called_once()
+                request = opener.call_args.args[0]
+                self.assertEqual(request.full_url, base + "/repos/o/r?per_page=10")
+                self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
 
 
 class PullRequestBody(unittest.TestCase):

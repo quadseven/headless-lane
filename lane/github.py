@@ -38,7 +38,9 @@ class GitHub:
         self._open = opener or urllib.request.urlopen
 
     def call(self, method: str, path: str, body=None, auth: str = ""):
-        url = path if path.startswith("http") else self.api + path
+        if not path.startswith("/") or path.startswith("//"):
+            raise ValueError("GitHub calls require a path starting with a single slash")
+        url = self.api + path
         if not url.startswith("https://"):
             raise ValueError("GitHub calls go over https only")
         data = None if body is None else json.dumps(body).encode()
