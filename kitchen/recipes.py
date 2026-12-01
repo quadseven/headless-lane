@@ -2,6 +2,11 @@
 
 
 def scale(ingredients: dict, from_servings: int, to_servings: int) -> dict:
-    """Multiply every quantity by to_servings / from_servings."""
+    """Multiply quantities by the serving ratio, rejecting invalid inputs."""
+    if from_servings <= 0:
+        raise ValueError(f"from_servings must be positive, got {from_servings}")
+    if to_servings < 0:
+        raise ValueError(f"to_servings cannot be negative, got {to_servings}")
+
     factor = to_servings / from_servings
     return {name: qty * factor for name, qty in ingredients.items()}
