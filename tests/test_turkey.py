@@ -8,6 +8,11 @@ class ThawDays(unittest.TestCase):
         self.assertEqual(turkey.thaw_days(12), 3)
         self.assertEqual(turkey.thaw_days(16), 4)
 
+    def test_partial_four_pounds_rounds_up(self):
+        self.assertEqual(turkey.thaw_days(13), 4)
+        self.assertEqual(turkey.thaw_days(1), 1)
+        self.assertEqual(turkey.thaw_days(12.5), 4)
+
     def test_rejects_weightless_turkey(self):
         with self.assertRaises(ValueError):
             turkey.thaw_days(0)
