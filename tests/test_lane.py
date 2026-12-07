@@ -296,7 +296,9 @@ class AppToken(unittest.TestCase):
     def test_jwt_is_signed_with_the_app_key(self):
         with tempfile.TemporaryDirectory() as d:
             key = os.path.join(d, "k.pem")
-            subprocess.run(["openssl", "genrsa", "-out", key, "2048"], check=True,
+            # 3072, not 2048: RSA below 3072 bits is weak by the post-quantum
+            # bar (infra#9097 / infra#9513), throwaway fixtures included.
+            subprocess.run(["openssl", "genrsa", "-out", key, "3072"], check=True,
                            capture_output=True)
             token = app_jwt("123", key, now=1_000_000)
             head, claims, sig = token.split(".")
