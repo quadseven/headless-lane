@@ -25,6 +25,7 @@ import time
 
 from . import config as config_mod
 from . import prbody, report
+from . import status as status_mod
 from .github import GitHub
 
 FORBIDDEN_PREFIXES = (".github/", "lane/", "deploy/")
@@ -33,6 +34,18 @@ SOCK = "/.sprite/api.sock"
 
 class Rejected(Exception):
     """The work does not meet the bar; the PR is not opened."""
+
+    def __init__(self, message: str, code: str = "rejected"):
+        super().__init__(message)
+        self.code = code
+
+
+class GitCommandError(RuntimeError):
+    """A git command on the lane's clone exited non-zero."""
+
+    def __init__(self, message: str, code: str = "git_error"):
+        super().__init__(message)
+        self.code = code
 
 
 # -- keep the Sprite awake while a ticket is in flight (Tasks API) -----------
@@ -68,6 +81,37 @@ def hold(name="headless-lane"):
         api("DELETE", f"/v1/tasks/{name}")
 
 
+@contextlib.contextmanager
+def heartbeat(cfg, issue_number: int, interval=None):
+    """Emit periodic heartbeat chat updates and refresh persisted heartbeat time."""
+    period = cfg.heartbeat_seconds if interval is None else interval
+    if period <= 0:
+        yield None
+        return
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def beat():
+        while not stop.wait(period):
+            elapsed = int(time.monotonic() - started)
+            with contextlib.suppress(OSError):
+                status_mod.touch_heartbeat(cfg.workdir)
+            report.send(
+                cfg.report_url,
+                "heartbeat",
+                f"#{issue_number}: agent still working ({elapsed}s elapsed)",
+                cfg.repo,
+            )
+
+    t = threading.Thread(target=beat, daemon=True)
+    t.start()
+    try:
+        yield t
+    finally:
+        stop.set()
+        t.join(timeout=5)
+
+
 # -- running things as the agent user ------------------------------------------
 
 def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
@@ -83,7 +127,10 @@ def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
                f"HOME={home}", f"USER={cfg.agent_user}",
                "PATH=/usr/local/bin:/usr/bin:/bin", "TERM=dumb", "bash", "-c", inner]
         if os.geteuid() != 0:
-            raise Rejected("an agent user needs the lane to run as root (to hide the socket)")
+            raise Rejected(
+                "an agent user needs the lane to run as root (to hide the socket)",
+                code="agent_user_requires_root",
+            )
         if offline:
             cmd = ["unshare", "--net", *cmd]  # checks run agent-written code: no network
         if os.path.exists(SOCK):
@@ -110,7 +157,7 @@ def reap_agent(cfg):
         if subprocess.run(["pgrep", "-u", cfg.agent_user], capture_output=True).returncode != 0:
             return
         time.sleep(0.1)
-    raise Rejected("agent processes would not die")
+    raise Rejected("agent processes would not die", code="agent_processes_stuck")
 
 
 # -- git, only ever on the lane's own root-owned clone --------------------------
@@ -131,7 +178,7 @@ def git(args, cwd, token="", check=True, ident=None):
     env["GIT_TERMINAL_PROMPT"] = "0"
     out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env)
     if check and out.returncode != 0:
-        raise RuntimeError(f"git {args[0]} failed: {out.stderr.strip()[:300]}")
+        raise GitCommandError(f"git {args[0]} failed: {out.stderr.strip()[:300]}")
     return out.stdout
 
 
@@ -174,9 +221,9 @@ def diff_trees(agent_dir, work):
             full = os.path.join(root, name)
             rel = os.path.relpath(full, agent_dir)
             if ".git" in pathlib.PurePath(rel).parts:
-                raise Rejected("the agent created a .git path: " + rel)
+                raise Rejected("the agent created a .git path: " + rel, code="agent_created_git_path")
             if os.path.islink(full):
-                raise Rejected("the agent created a symlink: " + rel)
+                raise Rejected("the agent created a symlink: " + rel, code="agent_created_symlink")
         for name in files:
             full = os.path.join(root, name)
             rel = os.path.relpath(full, agent_dir)
@@ -184,7 +231,7 @@ def diff_trees(agent_dir, work):
             # No st_dev test: an overlay root (a Sprite) gives copied files
             # a different device from their directory.
             if not os.path.isfile(full) or st.st_nlink > 1:
-                raise Rejected("the agent left a special, linked or foreign file: " + rel)
+                raise Rejected("the agent left a special, linked or foreign file: " + rel, code="agent_special_file")
             if name.endswith((".pyc", ".pyo")):
                 continue
             seen.add(rel)
@@ -217,7 +264,7 @@ def snapshot(agent_dir, work, snap):
     for rel in changed:
         real = os.path.realpath(os.path.join(agent_dir, rel))
         if not real.startswith(os.path.realpath(agent_dir) + os.sep):
-            raise Rejected("a changed file resolves outside the agent copy: " + rel)
+            raise Rejected("a changed file resolves outside the agent copy: " + rel, code="path_outside_agent_copy")
         dst = pathlib.Path(snap, rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(_read_nofollow(os.path.join(agent_dir, rel)))
@@ -230,9 +277,9 @@ def _inside(root, rel):
     real_root = os.path.realpath(root)
     parent = os.path.realpath(out.parent)
     if parent != real_root and not parent.startswith(real_root + os.sep):
-        raise Rejected("path escapes the tree: " + rel)
+        raise Rejected("path escapes the tree: " + rel, code="path_escapes_tree")
     if out.is_symlink():
-        raise Rejected("path is a symlink: " + rel)
+        raise Rejected("path is a symlink: " + rel, code="path_is_symlink")
     return out
 
 
@@ -253,13 +300,13 @@ def split_changes(files):
     """Validate the change set; return (test files, other files)."""
     bad = [f for f in files if f.startswith(FORBIDDEN_PREFIXES)]
     if bad:
-        raise Rejected("touched files the lane may not change: " + ", ".join(bad))
+        raise Rejected("touched files the lane may not change: " + ", ".join(bad), code="forbidden_path_modified")
     tests = [f for f in files if f.startswith("tests/")]
     other = [f for f in files if not f.startswith("tests/")]
     if not tests:
-        raise Rejected("no test was written")
+        raise Rejected("no test was written", code="missing_tests")
     if not other:
-        raise Rejected("only tests changed; nothing was fixed")
+        raise Rejected("only tests changed; nothing was fixed", code="only_tests_changed")
     return tests, other
 
 
@@ -284,11 +331,11 @@ def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout):
 
     red = run_in(os.path.basename(work) + ".red", tests, [])
     if red.returncode == 0:
-        raise Rejected("the new tests pass without the fix, so they prove nothing")
+        raise Rejected("the new tests pass without the fix, so they prove nothing", code="tests_pass_on_base")
     green = run_in(os.path.basename(work) + ".green", changed, deleted)
     if green.returncode != 0:
         print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
-        raise Rejected("checks fail with the fix (log kept on the lane)")
+        raise Rejected("checks fail with the fix (log kept on the lane)", code="checks_failed")
 
 
 # -- the coding agent --------------------------------------------------------
@@ -362,7 +409,7 @@ def assert_no_secrets(cfg, blobs):
     needles = secret_needles(cfg)
     for name, data in blobs:
         if TOKEN_SHAPES.search(data) or any(n in data for n in needles):
-            raise Rejected("a credential-shaped string would be published (" + name + ")")
+            raise Rejected("a credential-shaped string would be published (" + name + ")", code="secret_detected")
 
 
 def rebuild_agent_home(cfg):
@@ -461,7 +508,7 @@ def run_agent(cfg, agent_dir, issue, timeout):
     wipe_agent_home(cfg)  # the checks that follow run agent code; no login on disk for them
     if out.returncode != 0:
         print((out.stderr or out.stdout)[-1500:], file=sys.stderr)
-        raise Rejected(f"agent exited {out.returncode} (log kept on the lane)")
+        raise Rejected(f"agent exited {out.returncode} (log kept on the lane)", code="agent_nonzero_exit")
     text = out.stdout
     try:
         text = json.loads(out.stdout).get("result", out.stdout)
@@ -476,12 +523,14 @@ def work_one(cfg, gh, issue, deadline):
     say = lambda kind, text: report.send(cfg.report_url, kind, text, cfg.repo)
     n = issue["number"]
     url = issue["html_url"]
+    status_mod.update_active(cfg.workdir, issue_number=n, stage="claiming")
     gh.claim(n, cfg.claimed_label,
              "Claimed by headless-lane. Working it test-first now; a pull request follows,"
              " and a person merges it.")
     say("claim", f"claimed #{n} {issue['title']} {url}")
 
     # The lane's clone: root-owned, the only place git ever runs.
+    status_mod.update_active(cfg.workdir, issue_number=n, stage="cloning")
     work = os.path.join(cfg.workdir, f"issue-{n}")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(cfg.workdir, exist_ok=True)
@@ -500,8 +549,11 @@ def work_one(cfg, gh, issue, deadline):
         subprocess.run(["chown", "-R", cfg.agent_user, agent_dir], check=True)
 
     left = lambda: max(30, int(deadline - time.time()))
+    status_mod.update_active(cfg.workdir, issue_number=n, stage="agent")
     say("heartbeat", f"#{n}: agent is writing the failing test")
-    plan_text = run_agent(cfg, agent_dir, issue, left())
+    with heartbeat(cfg, n):
+        plan_text = run_agent(cfg, agent_dir, issue, left())
+    status_mod.update_active(cfg.workdir, issue_number=n, stage="verifying")
     snap = work + ".snap"
     changed, deleted = snapshot(agent_dir, work, snap)  # agent processes are reaped
     shutil.rmtree(agent_dir, ignore_errors=True)
@@ -511,28 +563,37 @@ def work_one(cfg, gh, issue, deadline):
     say("green", f"#{n}: all checks pass with the fix ({', '.join(other)})")
     sync_back(snap, work, changed, deleted)
     if sorted(changed_files(work)) != sorted(changed + deleted):
-        raise Rejected("the change set moved between the check and the commit")
+        raise Rejected("the change set moved between the check and the commit", code="changeset_drifted")
 
     plan = prbody.last_json_object(plan_text)
     if plan is None:
-        raise Rejected("agent gave no PR plan")
+        raise Rejected("agent gave no PR plan", code="missing_pr_plan")
     body = prbody.render(n, plan)
     assert_no_secrets(cfg, [(rel, pathlib.Path(snap, rel).read_bytes()) for rel in changed]
                       + [("pull request body", body.encode())])
 
+    status_mod.update_active(cfg.workdir, issue_number=n, stage="opening_pr")
     gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)  # fresh token for the push
     slug = gh.app_slug(cfg.app_id, cfg.key_path)
     ident = gh.bot_identity(slug)
     git(["add", "--all"], work)
     title = prbody.neutral(issue["title"])[:72]
     if prbody.CLOSING.search(title):
-        raise Rejected("issue title carries a closing keyword")
+        raise Rejected("issue title carries a closing keyword", code="title_closing_keyword")
     git(["commit", "--quiet", "-m", title, "-m", f"Refs #{n}"], work, ident=ident)
     git(["push", "--quiet", remote, f"HEAD:refs/heads/{branch}"], work, token=gh.token)
     pr = gh.open_pr(branch, base, title, body)
     gh.comment(n, f"Pull request opened: {pr['html_url']}")
     say("pr", f"#{n}: opened PR #{pr['number']} <{pr['html_url']}>")
     return pr
+
+
+def _report_skip(cfg, issue_number: int, raw_reason: str) -> tuple[str, str]:
+    code, summary = status_mod.classify_skip(raw_reason)
+    print(f"skipping #{issue_number}: {raw_reason}", file=sys.stderr)
+    if status_mod.record_skip(cfg.workdir, issue_number, code, summary):
+        report.send(cfg.report_url, "skip", f"#{issue_number}: skipped ({code}): {summary}", cfg.repo)
+    return code, summary
 
 
 def tick(cfg=None):
@@ -543,52 +604,95 @@ def tick(cfg=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print("another tick is running; skipping", file=sys.stderr)
+        lock.close()
         return "busy"
-    deadline = time.time() + cfg.max_minutes * 60
-    gh = GitHub(cfg.api, cfg.repo)
-    with hold():
-        gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)
-        queue = gh.queue(cfg.label, cfg.claimed_label)
-        if not queue:
-            print("queue empty; back to sleep", file=sys.stderr)
-            return "idle"
-        issue = None
-        for candidate in queue:  # one ticket per tick, oldest trusted first
-            why_not = gh.untrusted_reason(candidate["number"], cfg.label)
-            if why_not is None:
-                issue = candidate
-                break
-            print(f"skipping #{candidate['number']}: {why_not}", file=sys.stderr)
-        if issue is None:
-            print("no trusted issue in the queue; back to sleep", file=sys.stderr)
-            return "idle"
-        # Re-read the issue and re-check it, so the text the agent gets is the
-        # text the trust gate passed.
-        issue = gh.call("GET", f"/repos/{cfg.repo}/issues/{issue['number']}")
-        late = gh.untrusted_reason(issue["number"], cfg.label)
-        if late is not None:
-            print(f"skipping #{issue['number']}: {late}", file=sys.stderr)
-            return "idle"
-        # The agent reads GitHub's own rendered text, i.e. what the labeller saw.
-        issue = dict(issue, title=gh.visible["title"], body=gh.visible["body"])
-        try:
-            work_one(cfg, gh, issue, deadline)
-            return "pr"
-        except (Rejected, subprocess.TimeoutExpired, RuntimeError, ValueError) as err:
-            print(f"stopped on #{issue['number']}: {err!r}", file=sys.stderr)  # full detail: lane log only
-            if isinstance(err, subprocess.TimeoutExpired):
-                why = "the wall-clock cap was reached"
-            elif isinstance(err, Rejected):
-                why = "the lane refused the change (details are in the lane log)"
-            else:
-                why = "an internal error (details are in the lane log)"
-            report.send(cfg.report_url, "error", f"#{issue['number']}: stopped, {why}", cfg.repo)
-            with contextlib.suppress(Exception):
-                gh.comment(issue["number"],
-                           "headless-lane stopped without opening a pull request: " + why
-                           + "\n\nRemove the `" + cfg.claimed_label
-                           + "` label to let the lane try again.")
-            return "stopped"
+    current_issue = None
+    try:
+        status_mod.start_tick(cfg.workdir, stage="queue")
+        deadline = time.time() + cfg.max_minutes * 60
+        gh = GitHub(cfg.api, cfg.repo)
+        with hold():
+            gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)
+            queue = gh.queue(cfg.label, cfg.claimed_label)
+            if not queue:
+                status_mod.prune_skips(cfg.workdir, set())
+                status_mod.finish_tick(cfg.workdir, outcome="idle")
+                print("queue empty; back to sleep", file=sys.stderr)
+                return "idle"
+            issue = None
+            skipped_numbers = set()
+            last_skip = (None, None, None)
+            for candidate in queue:  # one ticket per tick, oldest trusted first
+                why_not = gh.untrusted_reason(candidate["number"], cfg.label)
+                if why_not is None:
+                    issue = candidate
+                    status_mod.clear_skip(cfg.workdir, candidate["number"])
+                    break
+                code, summary = _report_skip(cfg, candidate["number"], why_not)
+                skipped_numbers.add(candidate["number"])
+                last_skip = (candidate["number"], code, summary)
+            if issue is None:
+                status_mod.prune_skips(cfg.workdir, skipped_numbers)
+                status_mod.finish_tick(
+                    cfg.workdir,
+                    outcome="idle",
+                    issue_number=last_skip[0],
+                    reason_code=last_skip[1],
+                    reason_summary=last_skip[2],
+                )
+                print("no trusted issue in the queue; back to sleep", file=sys.stderr)
+                return "idle"
+            # Re-read the issue and re-check it, so the text the agent gets is the
+            # text the trust gate passed.
+            current_issue = issue["number"]
+            issue = gh.call("GET", f"/repos/{cfg.repo}/issues/{issue['number']}")
+            late = gh.untrusted_reason(issue["number"], cfg.label)
+            if late is not None:
+                code, summary = _report_skip(cfg, issue["number"], late)
+                status_mod.finish_tick(
+                    cfg.workdir,
+                    outcome="idle",
+                    issue_number=issue["number"],
+                    reason_code=code,
+                    reason_summary=summary,
+                )
+                return "idle"
+            # The agent reads GitHub's own rendered text, i.e. what the labeller saw.
+            issue = dict(issue, title=gh.visible["title"], body=gh.visible["body"])
+            try:
+                work_one(cfg, gh, issue, deadline)
+                status_mod.finish_tick(cfg.workdir, outcome="pr", issue_number=issue["number"])
+                return "pr"
+            except (Rejected, subprocess.TimeoutExpired, RuntimeError, ValueError) as err:
+                print(f"stopped on #{issue['number']}: {err!r}", file=sys.stderr)  # full detail: lane log only
+                code, summary = status_mod.classify_error(err)
+                report.send(cfg.report_url, "error", f"#{issue['number']}: stopped ({code}): {summary}", cfg.repo)
+                with contextlib.suppress(Exception):
+                    gh.comment(issue["number"],
+                               f"headless-lane stopped without opening a pull request ({code}): {summary}"
+                               + "\n\nRemove the `" + cfg.claimed_label
+                               + "` label to let the lane try again.")
+                status_mod.finish_tick(
+                    cfg.workdir,
+                    outcome="stopped",
+                    issue_number=issue["number"],
+                    reason_code=code,
+                    reason_summary=summary,
+                )
+                return "stopped"
+    except Exception as err:
+        code, summary = status_mod.classify_error(err)
+        with contextlib.suppress(OSError):
+            status_mod.finish_tick(
+                cfg.workdir,
+                outcome="crashed",
+                issue_number=current_issue,
+                reason_code=code,
+                reason_summary=summary,
+            )
+        raise
+    finally:
+        lock.close()
 
 
 if __name__ == "__main__":

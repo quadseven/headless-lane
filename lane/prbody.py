@@ -10,6 +10,14 @@ import re
 SIZES = ("XS", "S", "M", "L")
 
 
+class InvalidPlan(ValueError):
+    """The agent's PR plan is missing required fields or contains forbidden keywords."""
+
+    def __init__(self, message: str, code: str = "invalid_pr_plan"):
+        super().__init__(message)
+        self.code = code
+
+
 def last_json_object(text: str):
     """The last {...} object in the agent's final message, or None."""
     decoder = json.JSONDecoder()
@@ -65,7 +73,7 @@ def render(issue_number: int, plan: dict) -> str:
     if not out_of_scope:
         problems.append("no out of scope")
     if problems:
-        raise ValueError("PR plan rejected: " + ", ".join(problems))
+        raise InvalidPlan("PR plan rejected: " + ", ".join(problems), code="invalid_pr_plan")
     body = [
         "## Why", "", why, "",
         "## Summary", "", *("- " + s for s in summary), "",
@@ -78,5 +86,5 @@ def render(issue_number: int, plan: dict) -> str:
     ]
     text = "\n".join(body)
     if CLOSING.search(text):
-        raise ValueError("PR plan rejected: closing keyword")
+        raise InvalidPlan("PR plan rejected: closing keyword", code="pr_plan_closing_keyword")
     return text

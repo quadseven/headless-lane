@@ -15,6 +15,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config as config_mod
+from . import status as status_mod
 from . import tick as tick_mod
 
 _running = threading.Lock()
@@ -61,7 +62,15 @@ def make_handler(cfg):
 
         def do_GET(self):
             if self.path == "/healthz":
-                self._send(200, {"ok": True, "busy": _running.locked(), "last": _last["result"]})
+                self._send(200, {"ok": True, "busy": _running.locked()})
+            elif self.path == "/status":
+                if not secret_ok(self.headers.get("X-Tick-Secret", ""), cfg.tick_secret_path):
+                    self._send(401, {"error": "bad secret"})
+                    return
+                payload = status_mod.load(cfg.workdir)
+                if _running.locked():
+                    payload["busy"] = True
+                self._send(200, payload)
             else:
                 self._send(404, {"error": "not found"})
 

@@ -26,6 +26,7 @@ class Config:
     max_minutes: int          # wall-clock cap for one ticket
     tick_secret_path: str     # shared secret the /tick caller must present
     api: str = "https://api.github.com"
+    heartbeat_seconds: float = 120.0
 
 
 def load(env=None) -> Config:
@@ -58,4 +59,5 @@ def load(env=None) -> Config:
         agent_user=e.get("LANE_AGENT_USER", ""),
         max_minutes=int(e.get("LANE_MAX_MINUTES", "15")),
         tick_secret_path=e.get("LANE_TICK_SECRET_PATH", "/var/lib/headless-lane/tick-secret"),
+        heartbeat_seconds=float(e.get("LANE_HEARTBEAT_SECONDS", "120")),
     )
