@@ -17,6 +17,7 @@ import pathlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 import sys
@@ -161,6 +162,23 @@ def tree_copy(src, dst):
     shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns(".git"))
 
 
+_DIFF_CHUNK_SIZE = 64 * 1024
+
+
+def _files_equal(work_path, agent_path, chunk_size=_DIFF_CHUNK_SIZE):
+    """Compare two regular files in fixed-size chunks, stopping at the first mismatch."""
+    with open(work_path, "rb") as fa:
+        fd = os.open(agent_path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as fb:
+            while True:
+                ba = fa.read(chunk_size)
+                bb = fb.read(chunk_size)
+                if ba != bb:
+                    return False
+                if not ba:
+                    return True
+
+
 def diff_trees(agent_dir, work):
     """(changed or new files, deleted files) of the agent's copy against the clone.
 
@@ -170,26 +188,39 @@ def diff_trees(agent_dir, work):
     changed, seen = [], set()
     for root, dirs, files in os.walk(agent_dir):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
-        for name in dirs + files:
+        rel_root = os.path.relpath(root, agent_dir)
+        for name in dirs:
             full = os.path.join(root, name)
-            rel = os.path.relpath(full, agent_dir)
-            if ".git" in pathlib.PurePath(rel).parts:
+            rel = name if rel_root == "." else os.path.join(rel_root, name)
+            if name == ".git":
                 raise Rejected("the agent created a .git path: " + rel)
-            if os.path.islink(full):
+            if stat.S_ISLNK(os.lstat(full).st_mode):
                 raise Rejected("the agent created a symlink: " + rel)
         for name in files:
             full = os.path.join(root, name)
-            rel = os.path.relpath(full, agent_dir)
+            rel = name if rel_root == "." else os.path.join(rel_root, name)
+            if name == ".git":
+                raise Rejected("the agent created a .git path: " + rel)
             st = os.lstat(full)
+            if stat.S_ISLNK(st.st_mode):
+                raise Rejected("the agent created a symlink: " + rel)
             # No st_dev test: an overlay root (a Sprite) gives copied files
             # a different device from their directory.
-            if not os.path.isfile(full) or st.st_nlink > 1:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
                 raise Rejected("the agent left a special, linked or foreign file: " + rel)
             if name.endswith((".pyc", ".pyo")):
                 continue
             seen.add(rel)
-            mine = pathlib.Path(work, rel)
-            if not mine.is_file() or mine.read_bytes() != pathlib.Path(full).read_bytes():
+            mine_path = os.path.join(work, rel)
+            try:
+                mine_st = os.stat(mine_path)
+            except OSError:
+                changed.append(rel)
+                continue
+            if not stat.S_ISREG(mine_st.st_mode) or mine_st.st_size != st.st_size:
+                changed.append(rel)
+                continue
+            if st.st_size > 0 and not _files_equal(mine_path, full):
                 changed.append(rel)
     tracked = [f for f in git(["ls-files", "-z"], work).split("\0") if f]
     deleted = [f for f in tracked if f not in seen]
