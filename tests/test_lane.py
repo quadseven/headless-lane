@@ -196,6 +196,118 @@ class RedThenGreen(unittest.TestCase):
             os.unlink(os.path.join(agent, "pkg/m.py"))
             self.assertEqual(tick.diff_trees(agent, root), ([], ["pkg/m.py"]))
 
+    def test_detects_same_size_edit_with_forged_mtime(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            work_file = os.path.join(root, "pkg/m.py")
+            agent_file = os.path.join(agent, "pkg/m.py")
+            orig = pathlib.Path(work_file).read_bytes()
+            edited = orig.replace(b"+ 1", b"+ 2")
+            self.assertEqual(len(orig), len(edited))
+            pathlib.Path(agent_file).write_bytes(edited)
+            st = os.stat(work_file)
+            os.utime(agent_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual(tick.diff_trees(agent, root), (["pkg/m.py"], []))
+
+    def test_compares_multichunk_files_and_exact_chunk_multiples(self):
+        chunk = tick._DIFF_CHUNK_SIZE
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "clone")
+            agent = os.path.join(d, "agent")
+            os.mkdir(root)
+            git = self.repo(root)
+            pathlib.Path(root, "pkg/empty.bin").write_bytes(b"")
+            pathlib.Path(root, "pkg/exact_64k.bin").write_bytes(b"a" * chunk)
+            pathlib.Path(root, "pkg/exact_128k_diff.bin").write_bytes(b"b" * (2 * chunk))
+            pathlib.Path(root, "pkg/large_diff_start.bin").write_bytes(b"c" * (3 * chunk + 17))
+            pathlib.Path(root, "pkg/large_same.bin").write_bytes(b"d" * (3 * chunk + 17))
+            git("add", "-A")
+            git("commit", "-qm", "add binary fixtures")
+            tick.tree_copy(root, agent)
+
+            pathlib.Path(agent, "pkg/exact_128k_diff.bin").write_bytes(
+                b"b" * (2 * chunk - 1) + b"x"
+            )
+            pathlib.Path(agent, "pkg/large_diff_start.bin").write_bytes(
+                b"z" + b"c" * (3 * chunk + 16)
+            )
+            self.assertEqual(
+                tick.diff_trees(agent, root),
+                (["pkg/exact_128k_diff.bin", "pkg/large_diff_start.bin"], []),
+            )
+
+    def test_size_mismatch_fast_path_skips_reading_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "pkg/m.py").write_text("short\n")
+            pathlib.Path(agent, "pkg/new.py").write_text("new\n")
+            with unittest.mock.patch.object(
+                tick, "_files_equal", wraps=tick._files_equal
+            ) as spy:
+                changed, deleted = tick.diff_trees(agent, root)
+            self.assertEqual((changed, deleted), (["pkg/m.py", "pkg/new.py"], []))
+            # pkg/__init__.py and tests/__init__.py are 0 bytes, pkg/m.py differs in size,
+            # and pkg/new.py is new: none of them require opening for byte comparison.
+            spy.assert_not_called()
+
+    def test_marks_file_changed_when_work_has_directory_at_same_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            import shutil
+            shutil.rmtree(os.path.join(agent, "pkg"))
+            pathlib.Path(agent, "pkg").write_text("now a regular file\n")
+            self.assertEqual(
+                tick.diff_trees(agent, root),
+                (["pkg"], ["pkg/__init__.py", "pkg/m.py"]),
+            )
+
+    def test_refuses_hard_links_special_files_and_symlinked_dirs(self):
+        plants = (
+            lambda a: os.link(os.path.join(a, "pkg/m.py"), os.path.join(a, "pkg/hard.py")),
+            lambda a: os.symlink(os.path.join(a, "pkg"), os.path.join(a, "pkg_link")),
+            lambda a: os.mkfifo(os.path.join(a, "pkg/pipe")),
+            lambda a: pathlib.Path(a, "pkg/.git").write_text("gitdir: /tmp"),
+        )
+        for plant in plants:
+            with tempfile.TemporaryDirectory() as d:
+                root, agent = self.agent_copy(d)
+                plant(agent)
+                with self.assertRaises(tick.Rejected):
+                    tick.diff_trees(agent, root)
+
+    def test_skips_regular_pyc_but_rejects_linked_pyc(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "pkg/m.pyc").write_bytes(b"\x00\x01")
+            pathlib.Path(agent, "pkg/m.pyo").write_bytes(b"\x00\x02")
+            self.assertEqual(tick.diff_trees(agent, root), ([], []))
+
+        for plant in (
+            lambda a: os.symlink(os.path.join(a, "pkg/m.py"), os.path.join(a, "pkg/evil.pyc")),
+            lambda a: os.link(os.path.join(a, "pkg/m.py"), os.path.join(a, "pkg/evil.pyo")),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                root, agent = self.agent_copy(d)
+                plant(agent)
+                with self.assertRaises(tick.Rejected):
+                    tick.diff_trees(agent, root)
+
+    def test_lstats_each_agent_file_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            real_lstat = os.lstat
+            counts = {}
+
+            def counting_lstat(path, *args, **kwargs):
+                counts[path] = counts.get(path, 0) + 1
+                return real_lstat(path, *args, **kwargs)
+
+            with unittest.mock.patch("lane.tick.os.lstat", side_effect=counting_lstat):
+                self.assertEqual(tick.diff_trees(agent, root), ([], []))
+
+            for rel in ("pkg/__init__.py", "pkg/m.py", "tests/__init__.py"):
+                self.assertEqual(counts.get(os.path.join(agent, rel)), 1, rel)
+
 
 class Trust(unittest.TestCase):
     def gh(self, issue, permission="write"):
@@ -465,8 +577,9 @@ class ReasonCodes(unittest.TestCase):
                         self.fail(f"missing explicit code at {rel}:{node.lineno}")
                     self.assertIn(code, status.FAILURE_REASONS, f"unlisted code {code} at {rel}:{node.lineno}")
                     found_codes.add(code)
-        # 18 Rejected + 1 GitCommandError + 2 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 24
-        self.assertEqual(raise_count, 24)
+        # 20 Rejected + 1 GitCommandError + 2 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 26
+        # (agent_created_git_path and agent_created_symlink are raised in both dirs and files loops -> 24 distinct codes)
+        self.assertEqual(raise_count, 26)
         self.assertEqual(len(found_codes), 24)
 
     def test_prbody_errors_classify_as_pr_plan_rejections_not_internal_error(self):
