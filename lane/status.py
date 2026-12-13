@@ -81,25 +81,33 @@ def classify_error(err: BaseException) -> tuple[str, str]:
     return "internal_error", FAILURE_REASONS["internal_error"]
 
 
+_EXACT_SKIP_REASONS = {
+    "issue not readable": "issue_not_readable",
+    "no label event": "no_label_event",
+    "label applied by an unknown actor": "unknown_labeller",
+    "edited after it was labelled": "edited_after_label",
+    "retitled after it was labelled": "retitled_after_label",
+}
+
+_PREFIX_SKIP_REASONS = (
+    ("labelled by ", "no write access", "untrusted_labeller"),
+    ("body hides text", "", "hidden_markup"),
+)
+
+
+def _match_skip_code(text: str) -> str:
+    exact = _EXACT_SKIP_REASONS.get(text)
+    if exact is not None:
+        return exact
+    for prefix, required, code in _PREFIX_SKIP_REASONS:
+        if text.startswith(prefix) and required in text:
+            return code
+    return "untrusted_issue"
+
+
 def classify_skip(reason: str) -> tuple[str, str]:
     """Map a GitHub.untrusted_reason string to an allowlisted (reason_code, safe_summary)."""
-    text = str(reason or "")
-    if text == "issue not readable":
-        code = "issue_not_readable"
-    elif text == "no label event":
-        code = "no_label_event"
-    elif text == "label applied by an unknown actor":
-        code = "unknown_labeller"
-    elif text.startswith("labelled by ") and "no write access" in text:
-        code = "untrusted_labeller"
-    elif text.startswith("body hides text"):
-        code = "hidden_markup"
-    elif text == "edited after it was labelled":
-        code = "edited_after_label"
-    elif text == "retitled after it was labelled":
-        code = "retitled_after_label"
-    else:
-        code = "untrusted_issue"
+    code = _match_skip_code(str(reason or ""))
     return code, SKIP_REASONS[code]
 
 

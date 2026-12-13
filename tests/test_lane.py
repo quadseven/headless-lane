@@ -1,5 +1,6 @@
 import ast
 import base64
+import http.client
 import io
 import json
 import os
@@ -12,7 +13,6 @@ import time
 import unittest
 import unittest.mock
 import urllib.error
-import urllib.request
 from http.server import ThreadingHTTPServer
 
 from lane import config, prbody, report, server, status, tick
@@ -482,14 +482,14 @@ class StatusEndpoint(unittest.TestCase):
         return srv, t
 
     def _get(self, port, path, secret=None):
-        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method="GET")
-        if secret is not None:
-            req.add_header("X-Tick-Secret", secret)
+        headers = {"X-Tick-Secret": secret} if secret is not None else {}
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                return resp.status, json.loads(resp.read())
-        except urllib.error.HTTPError as err:
-            return err.code, json.loads(err.read())
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
 
     def test_status_auth_and_persistence_across_server_restarts(self):
         with tempfile.TemporaryDirectory() as d:
