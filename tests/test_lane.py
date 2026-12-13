@@ -472,17 +472,28 @@ class TickErrorHandling(unittest.TestCase):
             gh.call.return_value = issue
             gh.visible = {"title": issue["title"], "body": issue["body"]}
 
+            stderr = io.StringIO()
             with unittest.mock.patch.object(tick, "GitHub", return_value=gh), \
                     unittest.mock.patch.object(tick, "work_one",
                                                side_effect=FileNotFoundError("tests/test_old.py")), \
-                    unittest.mock.patch.object(tick.report, "send") as send:
+                    unittest.mock.patch.object(tick.report, "send") as send, \
+                    unittest.mock.patch.object(tick.sys, "stderr", stderr):
                 result = tick.tick(cfg)
 
             self.assertEqual(result, "stopped")
-            gh.comment.assert_called_once()
-            self.assertEqual(gh.comment.call_args.args[0], 42)
-            self.assertIn("internal error", gh.comment.call_args.args[1])
-            send.assert_called_once()
+            expected_why = "an internal error (details are in the lane log)"
+            gh.comment.assert_called_once_with(
+                42,
+                f"headless-lane stopped without opening a pull request: {expected_why}"
+                "\n\nRemove the `lane:claimed` label to let the lane try again.",
+            )
+            send.assert_called_once_with(
+                cfg.report_url,
+                "error",
+                f"#42: stopped, {expected_why}",
+                cfg.repo,
+            )
+            self.assertIn("stopped on #42: FileNotFoundError('tests/test_old.py')", stderr.getvalue())
 
 
 class Trust(unittest.TestCase):
