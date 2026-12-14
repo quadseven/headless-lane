@@ -1,10 +1,12 @@
 import ast
 import base64
+import gzip
 import http.client
 import io
 import json
 import os
 import pathlib
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -13,10 +15,10 @@ import time
 import unittest
 import unittest.mock
 import urllib.error
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from lane import config, prbody, report, server, status, tick
-from lane.github import GitHub, GitHubAPIError, app_jwt, pick_unclaimed
+from lane import config, github, prbody, report, server, status, tick
+from lane.github import GitHub, GitHubAPIError, GitHubRequestError, app_jwt, pick_unclaimed
 
 PLAN = {
     "why": "A 13 lb turkey needs 4 days, not 3.",
@@ -56,6 +58,388 @@ class GitHubCalls(unittest.TestCase):
                 request = opener.call_args.args[0]
                 self.assertEqual(request.full_url, base + "/repos/o/r?per_page=10")
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
+
+    def test_rejects_embedded_url_userinfo(self):
+        opener = unittest.mock.Mock(side_effect=lambda *args, **kwargs: io.BytesIO())
+        for api in (
+            "https://user@api.example",
+            "https://user:pass@api.example",
+            "https://@api.example",
+        ):
+            with self.subTest(api=api):
+                gh = GitHub(api, "o/r", token="test-token", opener=opener)
+                with self.assertRaises(GitHubRequestError) as ctx:
+                    gh.call("GET", "/repos/o/r")
+                self.assertEqual(ctx.exception.code, "insecure_github_url")
+        opener.assert_not_called()
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, body=b'{"ok": true}', headers=None, will_close=False):
+        self.status = status_code
+        self._body = body
+        self._headers = {k.lower(): v for k, v in (headers or {}).items()}
+        self.will_close = will_close
+        self.read_called = False
+
+    def getheader(self, name, default=None):
+        return self._headers.get(name.lower(), default)
+
+    def read(self):
+        self.read_called = True
+        return self._body
+
+
+class _FakeHTTPSConnection:
+    def __init__(self, host, port, timeout=None, context=None, handler=None):
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.context = context
+        self._handler = handler
+        self.sock = None
+        self.closed = False
+        self.requests = []
+        self._next_resp = None
+
+    def request(self, method, target, body=None, headers=None):
+        self.sock = object()
+        self.requests.append((method, target, body, dict(headers or {})))
+        result = self._handler(self, method, target, body, headers)
+        if isinstance(result, BaseException):
+            raise result
+        self._next_resp = result
+
+    def getresponse(self):
+        if isinstance(self._next_resp, BaseException):
+            raise self._next_resp
+        return self._next_resp
+
+    def close(self):
+        self.closed = True
+        self.sock = None
+
+
+class GitHubPooling(unittest.TestCase):
+    def setUp(self):
+        github._close_thread_pool()
+
+    def tearDown(self):
+        github._close_thread_pool()
+
+    def test_reuses_connection_across_sequential_calls_and_isolates_threads(self):
+        created = []
+        lock = threading.Lock()
+
+        def factory(host, port, timeout=None, context=None):
+            conn = _FakeHTTPSConnection(
+                host, port, timeout=timeout, context=context,
+                handler=lambda c, m, t, b, h: _FakeResponse(200, json.dumps({"path": t}).encode()),
+            )
+            with lock:
+                created.append((threading.get_ident(), conn))
+            return conn
+
+        gh = GitHub("https://api.example", "o/r", token="test-token")
+        with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory):
+            self.assertEqual(gh.call("GET", "/one"), {"path": "/one"})
+            self.assertEqual(gh.call("GET", "/two?a=1"), {"path": "/two?a=1"})
+
+            self.assertEqual(len(created), 1)
+            main_conn = created[0][1]
+            self.assertEqual(main_conn.timeout, 30)
+            self.assertIs(main_conn.context, github._SSL_CONTEXT)
+            self.assertEqual(len(main_conn.requests), 2)
+            req_headers = main_conn.requests[0][3]
+            self.assertEqual(req_headers["Connection"], "keep-alive")
+            self.assertEqual(req_headers["Accept-Encoding"], "gzip")
+            self.assertEqual(req_headers["Authorization"], "Bearer test-token")
+
+            # A second thread gets its own isolated connection and reuses it across its calls.
+            worker_results = []
+
+            def worker():
+                try:
+                    worker_results.append(gh.call("GET", "/worker-1"))
+                    worker_results.append(gh.call("GET", "/worker-2"))
+                finally:
+                    github._close_thread_pool()
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=5)
+            self.assertEqual(worker_results, [{"path": "/worker-1"}, {"path": "/worker-2"}])
+            self.assertEqual(len(created), 2)
+            self.assertNotEqual(created[0][0], created[1][0])
+            self.assertIsNot(created[0][1], created[1][1])
+            self.assertEqual(len(created[1][1].requests), 2)
+
+    def test_preserves_custom_opener_injection(self):
+        opener = unittest.mock.Mock(return_value=io.BytesIO(b'{"custom": true}'))
+        gh = GitHub("https://api.example", "o/r", token="test-token", opener=opener)
+        with unittest.mock.patch("lane.github.http.client.HTTPSConnection") as conn_cls:
+            self.assertEqual(gh.call("GET", "/repos/o/r"), {"custom": True})
+        opener.assert_called_once()
+        conn_cls.assert_not_called()
+
+    def test_stale_reused_socket_reconnects_once_on_get_but_never_retries_post(self):
+        created = []
+
+        def factory(host, port, timeout=None, context=None):
+            idx = len(created)
+
+            def handler(conn, method, target, body, headers):
+                if idx == 0 and len(conn.requests) == 2:
+                    return http.client.RemoteDisconnected("peer closed idle socket")
+                if idx == 1 and len(conn.requests) == 2:
+                    return ConnectionResetError("connection reset on write")
+                return _FakeResponse(200, json.dumps({"conn": idx, "req": len(conn.requests)}).encode())
+
+            conn = _FakeHTTPSConnection(host, port, timeout=timeout, context=context, handler=handler)
+            created.append(conn)
+            return conn
+
+        gh = GitHub("https://api.example", "o/r", token="test-token")
+        with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory):
+            # 1st call populates pool with conn 0
+            self.assertEqual(gh.call("GET", "/first"), {"conn": 0, "req": 1})
+            # 2nd GET hits stale socket on conn 0 -> evicts conn 0, transparently reconnects on conn 1
+            self.assertEqual(gh.call("GET", "/second"), {"conn": 1, "req": 1})
+            self.assertTrue(created[0].closed)
+            self.assertEqual(len(created), 2)
+            # 3rd call is POST on reused conn 1 -> fails and MUST NOT retry
+            with self.assertRaises(ConnectionResetError):
+                gh.call("POST", "/issues", body={"title": "x"})
+            self.assertTrue(created[1].closed)
+            self.assertEqual(len(created), 2)
+
+    def test_evicts_on_idle_ttl_and_connection_close(self):
+        created = []
+        now = [100.0]
+
+        def factory(host, port, timeout=None, context=None):
+            idx = len(created)
+
+            def handler(conn, method, target, body, headers):
+                if target == "/close-me":
+                    return _FakeResponse(200, b'{"closed": true}', headers={"Connection": "close"})
+                return _FakeResponse(200, json.dumps({"conn": idx}).encode())
+
+            conn = _FakeHTTPSConnection(host, port, timeout=timeout, context=context, handler=handler)
+            created.append(conn)
+            return conn
+
+        gh = GitHub("https://api.example", "o/r", token="test-token")
+        with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory), \
+                unittest.mock.patch("lane.github.time.monotonic", side_effect=lambda: now[0]):
+            self.assertEqual(gh.call("GET", "/a"), {"conn": 0})
+            now[0] += 44.0
+            self.assertEqual(gh.call("GET", "/b"), {"conn": 0})
+            # Exceed 45s idle TTL -> evict conn 0 and open conn 1
+            now[0] += 46.0
+            self.assertEqual(gh.call("GET", "/c"), {"conn": 1})
+            self.assertTrue(created[0].closed)
+            # Connection: close response header -> evict conn 1, next call opens conn 2
+            self.assertEqual(gh.call("GET", "/close-me"), {"closed": True})
+            self.assertTrue(created[1].closed)
+            self.assertEqual(gh.call("GET", "/d"), {"conn": 2})
+
+    def test_does_not_follow_302_redirects_and_unpacks_gzip(self):
+        created = []
+        redirect_responses = []
+
+        def factory(host, port, timeout=None, context=None):
+            def handler(conn, method, target, body, headers):
+                if target == "/redirect":
+                    resp = _FakeResponse(
+                        302, b"redirect body", headers={"Location": "https://other.example/leak"}
+                    )
+                    redirect_responses.append(resp)
+                    return resp
+                payload = gzip.compress(b'{"compressed": true}')
+                return _FakeResponse(200, payload, headers={"Content-Encoding": "gzip"})
+
+            conn = _FakeHTTPSConnection(host, port, timeout=timeout, context=context, handler=handler)
+            created.append(conn)
+            return conn
+
+        gh = GitHub("https://api.example", "o/r", token="test-token")
+        with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory):
+            self.assertIsNone(gh.call("GET", "/redirect"))
+            self.assertEqual(gh.call("GET", "/gzipped"), {"compressed": True})
+        self.assertEqual(len(redirect_responses), 1)
+        self.assertTrue(redirect_responses[0].read_called)
+        self.assertEqual(len(created), 1)
+        self.assertEqual([r[1] for r in created[0].requests], ["/redirect", "/gzipped"])
+
+    def test_evicts_connection_on_corrupt_gzip_body(self):
+        created = []
+
+        def factory(host, port, timeout=None, context=None):
+            idx = len(created)
+
+            def handler(conn, method, target, body, headers):
+                if target == "/bad-gzip":
+                    return _FakeResponse(200, b"not-valid-gzip", headers={"Content-Encoding": "gzip"})
+                return _FakeResponse(200, json.dumps({"conn": idx}).encode())
+
+            conn = _FakeHTTPSConnection(host, port, timeout=timeout, context=context, handler=handler)
+            created.append(conn)
+            return conn
+
+        gh = GitHub("https://api.example", "o/r", token="test-token")
+        with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory):
+            self.assertEqual(gh.call("GET", "/ok"), {"conn": 0})
+            with self.assertRaises(gzip.BadGzipFile):
+                gh.call("GET", "/bad-gzip")
+            self.assertTrue(created[0].closed)
+            self.assertEqual(gh.call("GET", "/after"), {"conn": 1})
+        self.assertEqual(len(created), 2)
+
+    def test_proxy_fallback_and_bypass(self):
+        gh = GitHub("https://api.example", "o/r", token="test-token")
+        with unittest.mock.patch(
+            "lane.github.urllib.request.getproxies", return_value={"https": "http://proxy.example:8080"}
+        ), unittest.mock.patch(
+            "lane.github.urllib.request.proxy_bypass", return_value=False
+        ), unittest.mock.patch(
+            "lane.github.urllib.request.urlopen", return_value=io.BytesIO(b'{"via": "proxy"}')
+        ) as mock_urlopen, unittest.mock.patch(
+            "lane.github.http.client.HTTPSConnection"
+        ) as conn_cls:
+            self.assertEqual(gh.call("GET", "/repos/o/r"), {"via": "proxy"})
+            mock_urlopen.assert_called_once()
+            self.assertEqual(mock_urlopen.call_args.kwargs.get("timeout"), 30)
+            conn_cls.assert_not_called()
+
+        # When proxy_bypass returns True, use the direct pooled connection instead of urlopen.
+        created = []
+
+        def factory(host, port, timeout=None, context=None):
+            conn = _FakeHTTPSConnection(
+                host, port, timeout=timeout, context=context,
+                handler=lambda c, m, t, b, h: _FakeResponse(200, b'{"via": "pool"}'),
+            )
+            created.append(conn)
+            return conn
+
+        with unittest.mock.patch(
+            "lane.github.urllib.request.getproxies", return_value={"https": "http://proxy.example:8080"}
+        ), unittest.mock.patch(
+            "lane.github.urllib.request.proxy_bypass", return_value=True
+        ), unittest.mock.patch(
+            "lane.github.urllib.request.urlopen"
+        ) as mock_urlopen, unittest.mock.patch(
+            "lane.github.http.client.HTTPSConnection", side_effect=factory
+        ):
+            self.assertEqual(gh.call("GET", "/repos/o/r"), {"via": "pool"})
+            mock_urlopen.assert_not_called()
+            self.assertEqual(len(created), 1)
+
+    def test_pooled_http_error_matches_opener_error_format_and_reason_code(self):
+        err_body = b"x" * 400
+
+        def factory(host, port, timeout=None, context=None):
+            return _FakeHTTPSConnection(
+                host, port, timeout=timeout, context=context,
+                handler=lambda c, m, t, b, h: _FakeResponse(422, err_body),
+            )
+
+        gh_pooled = GitHub("https://api.example", "o/r", token="t")
+        with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory):
+            with self.assertRaises(GitHubAPIError) as pooled_ctx:
+                gh_pooled.call("POST", "/repos/o/r/pulls", body={})
+
+        http_err = urllib.error.HTTPError(
+            "https://api.example/repos/o/r/pulls", 422, "Unprocessable", {}, io.BytesIO(err_body)
+        )
+        gh_opener = GitHub("https://api.example", "o/r", token="t", opener=unittest.mock.Mock(side_effect=http_err))
+        with self.assertRaises(GitHubAPIError) as opener_ctx:
+            gh_opener.call("POST", "/repos/o/r/pulls", body={})
+
+        self.assertEqual(str(pooled_ctx.exception), str(opener_ctx.exception))
+        self.assertEqual(status.classify_error(pooled_ctx.exception)[0], "github_api_error")
+        self.assertIsInstance(pooled_ctx.exception, RuntimeError)
+
+    def test_loopback_https_reuses_single_tls_socket(self):
+        with tempfile.TemporaryDirectory() as d:
+            cert = os.path.join(d, "cert.pem")
+            key = os.path.join(d, "key.pem")
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes",
+                    "-keyout", key, "-out", cert, "-days", "1",
+                    "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            accepted_sockets = 0
+            sock_lock = threading.Lock()
+
+            class _Handler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                disable_nagle_algorithm = True
+
+                def log_message(self, format, *args):
+                    return
+
+                def do_GET(self):
+                    if self.path == "/redir":
+                        body = b"redirect body"
+                        self.send_response(302)
+                        self.send_header("Location", "https://127.0.0.1:1/never")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    payload = gzip.compress(json.dumps({"path": self.path}).encode())
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            class _CountingTLSServer(ThreadingHTTPServer):
+                def get_request(self):
+                    nonlocal accepted_sockets
+                    conn, addr = super().get_request()
+                    with sock_lock:
+                        accepted_sockets += 1
+                    return conn, addr
+
+            server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            server_ctx.load_cert_chain(certfile=cert, keyfile=key)
+            client_ctx = ssl.create_default_context(cafile=cert)
+
+            srv = _CountingTLSServer(("127.0.0.1", 0), _Handler)
+            srv.socket = server_ctx.wrap_socket(srv.socket, server_side=True)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                gh = GitHub(f"https://127.0.0.1:{port}", "o/r", token="t")
+                with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                        unittest.mock.patch.object(github, "_SSL_CONTEXT", client_ctx):
+                    for idx in range(20):
+                        self.assertEqual(gh.call("GET", f"/ping/{idx}"), {"path": f"/ping/{idx}"})
+                    self.assertIsNone(gh.call("GET", "/redir"))
+                    self.assertEqual(gh.call("GET", "/ping/after-redir"), {"path": "/ping/after-redir"})
+                self.assertEqual(accepted_sockets, 1)
+            finally:
+                github._close_thread_pool()
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=5)
 
 
 class PullRequestBody(unittest.TestCase):
