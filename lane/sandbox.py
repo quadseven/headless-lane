@@ -108,33 +108,60 @@ def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False, *, reaper=
         reap(cfg)
 
 
+def _format_reap_detail(pkill_res, probe_res, timed_out):
+    """Format stderr/timeout diagnostics from the last reap attempt."""
+    parts = []
+    for label, res in (("pkill", pkill_res), ("pgrep", probe_res)):
+        if res is None:
+            continue
+        err = getattr(res, "stderr", None)
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
+        if isinstance(err, str) and err.strip():
+            parts.append(f"{label}: {err.strip()}")
+    if timed_out and not parts:
+        parts.append("reap command timed out")
+    return "; ".join(parts)
+
+
 def reap_agent(cfg):
     """Nothing the agent started may outlive its turn: kill until none remain."""
     if not cfg.agent_user:
         return
     pkill_cmd = ["pkill", "-KILL", "-u", cfg.agent_user]
     pgrep_cmd = ["pgrep", "-u", cfg.agent_user]
+    last_kill = None
+    last_probe = None
+    last_timed_out = False
     for _ in range(_REAP_MAX_ATTEMPTS):
         try:
-            subprocess.run(  # noqa: S603, RUF100
+            last_kill = subprocess.run(  # noqa: S603, RUF100
                 pkill_cmd,
                 check=False,
                 capture_output=True,
                 timeout=_REAP_CMD_TIMEOUT,
             )
-            probe = subprocess.run(  # noqa: S603, RUF100
+            last_probe = subprocess.run(  # noqa: S603, RUF100
                 pgrep_cmd,
                 check=False,
                 capture_output=True,
                 timeout=_REAP_CMD_TIMEOUT,
             )
+            last_timed_out = False
         except subprocess.TimeoutExpired:
+            last_timed_out = True
             time.sleep(_REAP_POLL_INTERVAL)
             continue
-        if probe.returncode != 0:
+        if last_probe.returncode != 0:
             return
         time.sleep(_REAP_POLL_INTERVAL)
-    raise Rejected("agent processes would not die", code="agent_processes_stuck")
+    detail = _format_reap_detail(last_kill, last_probe, last_timed_out)
+    msg = (
+        f"agent processes would not die ({detail})"
+        if detail
+        else "agent processes would not die"
+    )
+    raise Rejected(msg, code="agent_processes_stuck")
 
 
 # -- the agent's sandbox copy -------------------------------------------------
@@ -159,7 +186,7 @@ def _files_equal(work_path, agent_path, chunk_size=_DIFF_CHUNK_SIZE):
                 bb = fb.read(chunk_size)
                 if ba != bb:
                     return False
-                if not ba:
+                if not ba and not bb:
                     return True
 
 

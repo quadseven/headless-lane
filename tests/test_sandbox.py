@@ -148,6 +148,23 @@ class AsAgentAndReapTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "agent_processes_stuck")
             self.assertEqual(sleep_mock.call_count, sandbox._REAP_MAX_ATTEMPTS)
 
+    def test_reap_agent_includes_stderr_diagnostic_when_processes_persist(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d, agent_user="agent")
+            responses = [
+                _proc(1, stderr=b"pkill: operation not permitted\n"),
+                _proc(0, stderr=b"pgrep: warning\n"),
+            ] * sandbox._REAP_MAX_ATTEMPTS
+            with (
+                mock.patch.object(sandbox.subprocess, "run", side_effect=responses),
+                mock.patch.object(sandbox.time, "sleep"),
+                self.assertRaises(Rejected) as ctx,
+            ):
+                sandbox.reap_agent(cfg)
+            self.assertEqual(ctx.exception.code, "agent_processes_stuck")
+            self.assertIn("pkill: operation not permitted", str(ctx.exception))
+            self.assertIn("pgrep: warning", str(ctx.exception))
+
     def test_reap_agent_retries_on_timeout_and_raises_stuck(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d, agent_user="agent")
@@ -163,6 +180,7 @@ class AsAgentAndReapTests(unittest.TestCase):
             ):
                 sandbox.reap_agent(cfg)
             self.assertEqual(ctx.exception.code, "agent_processes_stuck")
+            self.assertIn("timed out", str(ctx.exception))
             self.assertEqual(sleep_mock.call_count, sandbox._REAP_MAX_ATTEMPTS)
 
 
@@ -194,6 +212,13 @@ class TreeCopyAndFilesEqualTests(unittest.TestCase):
 
             b.write_bytes(b"abcd" * 9 + b"abcX")
             self.assertFalse(sandbox._files_equal(str(a), str(b), chunk_size=8))
+
+            a.write_bytes(b"")
+            b.write_bytes(b"nonempty")
+            self.assertFalse(sandbox._files_equal(str(a), str(b), chunk_size=8))
+            self.assertFalse(sandbox._files_equal(str(b), str(a), chunk_size=8))
+            b.write_bytes(b"")
+            self.assertTrue(sandbox._files_equal(str(a), str(b), chunk_size=8))
 
             os.symlink(a, link)
             with self.assertRaises(OSError):
