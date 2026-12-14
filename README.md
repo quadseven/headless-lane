@@ -74,10 +74,60 @@ report channel.
 - No merges, no issue closes, ever.
 - A Sprites Task holds the Sprite awake only while a ticket is in flight.
 
+## Configuration
+
+Everything is configuration read from the environment by `lane/config.py` and
+`lane/server.py`, so the same code runs as a Sprite service or a Kubernetes Deployment.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `LANE_REPO` | yes | — | Single GitHub repository (`<owner>/<name>`) the lane may touch |
+| `LANE_APP_ID` | yes | — | GitHub App ID for the lane's identity |
+| `LANE_INSTALLATION_ID` | yes | — | GitHub App installation ID for `LANE_REPO` |
+| `LANE_LABEL` | no | `lane:sprite` | Issue label that marks the lane's queue |
+| `LANE_CLAIMED_LABEL` | no | `lane:claimed` | Label applied when the lane claims an issue |
+| `LANE_KEY_PATH` | no | `/var/lib/headless-lane/app.pem` | Path to the GitHub App private key |
+| `LANE_REPORT_URL` | no | `""` (off) | Sprites connector gateway URL for progress reports |
+| `LANE_WORKDIR` | no | `/var/lib/headless-lane/work` | Directory for the lane's root-owned git clones |
+| `LANE_SANDBOX` | no | `/var/lib/headless-lane-sandbox` | Directory for the agent's plain-file copies |
+| `LANE_LOGIN_TEMPLATE` | no | `/var/lib/headless-lane/agent-login` | Root-owned copy of the agent's Claude login |
+| `LANE_CHECK_CMD` | no | `python3 -P -m unittest discover -s tests -t .` | Repository check command replayed by the lane |
+| `LANE_AGENT_CMD` | no | `claude -p --output-format json --max-turns 40 --permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep --disallowedTools Bash,WebFetch,WebSearch,'Read(~/**)','Edit(~/**)','Write(~/**)'` | Coding agent command, fed the prompt on stdin |
+| `LANE_AGENT_USER` | no | `""` (same user; `deploy/setup.sh` defaults to `lane-agent`) | Unprivileged Unix user to run the agent and checks as |
+| `LANE_MAX_MINUTES` | no | `15` | Wall-clock cap in minutes for one ticket |
+| `LANE_TICK_SECRET_PATH` | no | `/var/lib/headless-lane/tick-secret` | Path to the shared secret required by `POST /tick` |
+| `LANE_HEARTBEAT_SECONDS` | no | `120.0` | Interval in seconds between heartbeat reports during an active tick (`0` disables) |
+| `LANE_HOST` | no | `127.0.0.1` | Bind address for `lane/server.py` (the Sprite proxy reaches loopback) |
+| `LANE_PORT` | no | `8080` | Listen port for `lane/server.py` |
+
+## HTTP endpoints
+
+`lane/server.py` exposes two JSON endpoints:
+
+- `GET /healthz`: requires no secret and reveals nothing sensitive. Returns `200` with
+  `{"ok": true, "busy": <bool>, "last": <result-or-null>}`.
+- `POST /tick`: requires `X-Tick-Secret` matching the secret stored at
+  `LANE_TICK_SECRET_PATH` (`401` with `{"error": "bad secret"}` if missing or wrong).
+  Starts one tick in the background and answers immediately with `202`
+  (`{"started": true}`), or `409` (`{"started": false}`) if a tick is already running.
+
+Any other path returns `404` (`{"error": "not found"}`).
+
 ## Run it
 
-Everything is configuration, so the same code runs as a Sprite service or a
-Kubernetes Deployment.
+Create the lane's GitHub App from `deploy/app-manifest.json` (which requests
+`contents: write`, `issues: write`, `pull_requests: write`, `metadata: read`, and no
+webhook events), install it on the single target repository, and generate a private key.
+
+Before running `deploy/setup.sh` on the Sprite, two prerequisites must be in place:
+
+1. Place the GitHub App private key at `/var/lib/headless-lane/app.pem` (non-empty;
+   `deploy/setup.sh` enforces mode `0600`).
+2. Sign the agent user (`lane-agent` by default, or `LANE_AGENT_USER`) in to Claude so
+   `~/.claude/.credentials.json` (and `~/.claude.json` if present) can be copied into
+   the root-owned `/var/lib/headless-lane/agent-login`.
+
+Then install the lane and register the Sprite service:
 
 ```sh
 # on the Sprite, from a checkout of this repo
@@ -87,11 +137,29 @@ sprite-env services create lane --cmd /usr/bin/sudo \
      --args "-n,/opt/headless-lane/run.sh" --http-port 8080
 ```
 
+`deploy/setup.sh` checks both prerequisites, generates
+`/var/lib/headless-lane/tick-secret` (mode `0600`) if it does not already exist,
+denies `cron`/`at` for the agent user, copies `lane/` and `deploy/` into
+`/opt/headless-lane/`, writes `/etc/headless-lane.env` (mode `0600`), and installs
+`/opt/headless-lane/run.sh` to load `/etc/headless-lane.env` and start `lane/server.py`.
+
+To create the lane's labels (`lane:sprite`, `lane:claimed`, `size:XS`) and starter
+issues as the lane's own GitHub App, run `deploy/seed.py` (idempotent: existing labels
+and open issues with the same title are skipped; starter issues are filed without
+`lane:sprite`, so add `lane:sprite` to one to queue it):
+
+```sh
+sudo sh -c 'set -a; . /etc/headless-lane.env; cd /opt/headless-lane && python3 -m deploy.seed'
+```
+
 `.github/workflows/tick.yml` knocks every 15 minutes when the repository variable
-`LANE_ENABLED` is `true`. A manual knock:
+`LANE_ENABLED` is `true`, using repository variable `LANE_TICK_URL` and repository
+secret `LANE_TICK_SECRET` (matching `/var/lib/headless-lane/tick-secret`). A manual
+knock and health check:
 
 ```sh
 curl -X POST -H "X-Tick-Secret: $SECRET" https://<sprite-url>/tick
+curl https://<sprite-url>/healthz
 ```
 
 ## Tests
@@ -101,6 +169,8 @@ python3 -m unittest discover -s tests -t .
 ```
 
 The lane's own tests cover the queue filter, the PR body format, the change-set rules,
-the red-then-green proof against a real git repository, the tick secret, and the App
-JWT signature. `kitchen/` is the small Thanksgiving codebase the starter issues are
-about; `python3 -m kitchen 12 8` prints a thaw, roast and gravy plan.
+the red-then-green proof against a real git repository, the tick secret, the App JWT
+signature, and keeping `README.md` and `AGENTS.md` in sync with `lane/`, `deploy/`, and
+the repository tree (`tests/test_readme_doc.py` and `tests/test_agents_doc.py`).
+`kitchen/` is the small Thanksgiving codebase the starter issues are about;
+`python3 -m kitchen 12 8` prints a thaw, roast and gravy plan.
