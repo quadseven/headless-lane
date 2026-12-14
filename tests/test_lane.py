@@ -341,6 +341,208 @@ class Trust(unittest.TestCase):
         reason = self.gh(self.issue(), permission="read").untrusted_reason(1, "lane:sprite")
         self.assertIn("no write access", reason)
 
+    def test_caches_collaborator_permission_per_instance(self):
+        perm_calls = []
+
+        def make_gh():
+            gh = GitHub("https://api.example", "o/r")
+            issue = self.issue()
+
+            def call(method, path, body=None, auth=""):
+                if path == "/graphql":
+                    return {"data": {"repository": {"issue": issue}}}
+                perm_calls.append(path)
+                return {"permission": "write"}
+
+            gh.call = call
+            return gh
+
+        gh1 = make_gh()
+        self.assertIsNone(gh1.untrusted_reason(1, "lane:sprite"))
+        self.assertIsNone(gh1.untrusted_reason(2, "lane:sprite"))
+        self.assertEqual(perm_calls, ["/repos/o/r/collaborators/maintainer/permission"])
+
+        # A fresh GitHub instance (next tick) must not reuse cached permissions.
+        gh2 = make_gh()
+        self.assertIsNone(gh2.untrusted_reason(3, "lane:sprite"))
+        self.assertEqual(len(perm_calls), 2)
+
+    def test_does_not_cache_failed_permission_lookups(self):
+        gh = GitHub("https://api.example", "o/r")
+        issue = self.issue()
+        attempts = []
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                return {"data": {"repository": {"issue": issue}}}
+            attempts.append(path)
+            raise RuntimeError("GitHub GET /repos/o/r/collaborators/maintainer/permission -> 500: boom")
+
+        gh.call = call
+        with self.assertRaises(RuntimeError):
+            gh.untrusted_reason(1, "lane:sprite")
+        with self.assertRaises(RuntimeError):
+            gh.untrusted_reason(2, "lane:sprite")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(gh._permissions, {})
+
+    def test_prefetch_trust_views_batches_in_chunks_of_ten_and_fails_closed_on_missing(self):
+        gh = GitHub("https://api.example", "o/r")
+        graphql_calls = []
+        valid_issue = self.issue()
+        valid_issue["title"] = "Rendered title"
+        valid_issue["bodyText"] = "Rendered body"
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                graphql_calls.append(body["query"])
+                if "i0: issue(number: 1)" in body["query"]:
+                    # Issue 2 is explicitly null; issue 3 is omitted from response.
+                    repo = {f"i{idx}": valid_issue for idx in range(10)}
+                    repo["i1"] = None
+                    del repo["i2"]
+                    return {"data": {"repository": repo}}
+                if "i0: issue(number: 11)" in body["query"]:
+                    return {"data": {"repository": {"i0": valid_issue, "i1": valid_issue}}}
+                # Fallback single-issue query
+                return {"data": {"repository": {"issue": valid_issue}}}
+            return {"permission": "write"}
+
+        gh.call = call
+        gh.prefetch_trust_views(list(range(1, 13)))
+        self.assertEqual(len(graphql_calls), 2)
+        self.assertIn("i9: issue(number: 10)", graphql_calls[0])
+        self.assertNotIn("i10:", graphql_calls[0])
+        self.assertIn("i0: issue(number: 11)", graphql_calls[1])
+        self.assertIn("i1: issue(number: 12)", graphql_calls[1])
+
+        self.assertIsNone(gh.untrusted_reason(1, "lane:sprite"))
+        self.assertEqual(gh.visible, {"title": "Rendered title", "body": "Rendered body"})
+        self.assertEqual(gh.untrusted_reason(2, "lane:sprite"), "issue not readable")
+        self.assertEqual(gh.untrusted_reason(3, "lane:sprite"), "issue not readable")
+        self.assertIsNone(gh.untrusted_reason(12, "lane:sprite"))
+        # None of the prefetched checks triggered a fallback GraphQL call.
+        self.assertEqual(len(graphql_calls), 2)
+
+        # Consumed entries are popped, so re-checking issue 1 falls back to _trust_view.
+        self.assertIsNone(gh.untrusted_reason(1, "lane:sprite"))
+        self.assertEqual(len(graphql_calls), 3)
+
+    def test_prefetch_trust_views_rejects_invalid_issue_numbers(self):
+        gh = GitHub("https://api.example", "o/r")
+        calls = []
+        gh.call = lambda *args, **kwargs: calls.append((args, kwargs))
+        for bad in ([0], [-1], [True], ["1"], [1, "2; evil"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gh.prefetch_trust_views(bad)
+        self.assertEqual(calls, [])
+
+
+class TickDispatch(unittest.TestCase):
+    def _run_tick(self, queue_issues, trust_views, perms):
+        calls = []
+        worked = []
+
+        def fake_call(self_gh, method, path, body=None, auth=""):
+            calls.append((method, path))
+            if path.startswith("/app/installations/"):
+                return {"token": "tok"}
+            if path.startswith("/repos/o/r/issues?"):
+                return queue_issues
+            if path == "/graphql":
+                repo = {}
+                import re
+                for alias, num_str in re.findall(r"(i\d+): issue\(number: (\d+)\)", body["query"]):
+                    repo[alias] = trust_views.get(int(num_str))
+                return {"data": {"repository": repo}}
+            if "/collaborators/" in path:
+                actor = path.split("/collaborators/")[1].split("/")[0]
+                return {"permission": perms[actor]}
+            raise AssertionError(f"unexpected GitHub call: {method} {path}")
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load({
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": d,
+            })
+            with unittest.mock.patch.object(GitHub, "call", fake_call), \
+                    unittest.mock.patch.object(GitHub, "mint", lambda self_gh, *a: setattr(self_gh, "token", "tok")), \
+                    unittest.mock.patch.object(tick, "hold", lambda *a, **k: unittest.mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *e: None)), \
+                    unittest.mock.patch.object(tick, "work_one", side_effect=lambda c, g, iss, dl: worked.append(iss)):
+                result = tick.tick(cfg)
+        return result, calls, worked
+
+    def test_tick_batches_trust_views_drops_recheck_and_passes_visible_text(self):
+        queue_issues = [{
+            "number": 7,
+            "html_url": "https://github.com/o/r/issues/7",
+            "title": "Raw REST title",
+            "body": "Raw REST body",
+            "labels": [{"name": "lane:sprite"}],
+        }]
+        trust_views = {
+            7: {
+                "lastEditedAt": None,
+                "title": "Verified GraphQL title",
+                "body": "Verified raw body",
+                "bodyText": "Verified rendered body",
+                "timelineItems": {"nodes": [{
+                    "createdAt": "2026-11-29T10:00:00Z",
+                    "label": {"name": "lane:sprite"},
+                    "actor": {"login": "maintainer"},
+                }]},
+            }
+        }
+        result, calls, worked = self._run_tick(queue_issues, trust_views, {"maintainer": "write"})
+        self.assertEqual(result, "pr")
+        self.assertEqual(len(worked), 1)
+        self.assertEqual(worked[0]["number"], 7)
+        self.assertEqual(worked[0]["html_url"], "https://github.com/o/r/issues/7")
+        self.assertEqual(worked[0]["title"], "Verified GraphQL title")
+        self.assertEqual(worked[0]["body"], "Verified rendered body")
+        # Depth 1: 1 queue GET + 1 batched GraphQL + 1 collaborator permission GET = 3 calls.
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(any(p == "/repos/o/r/issues/7" for _, p in calls))
+
+    def test_tick_depth_20_uses_chunked_graphql_and_cached_permissions(self):
+        actors = ["reader_a", "reader_b", "maintainer"]
+        queue_issues = [
+            {
+                "number": n,
+                "html_url": f"https://github.com/o/r/issues/{n}",
+                "title": f"Issue {n}",
+                "body": f"Body {n}",
+                "labels": [{"name": "lane:sprite"}],
+            }
+            for n in range(1, 21)
+        ]
+        trust_views = {}
+        for n in range(1, 21):
+            actor = "maintainer" if n == 20 else actors[(n - 1) % 2]
+            trust_views[n] = {
+                "lastEditedAt": None,
+                "title": f"Verified {n}",
+                "body": f"Body {n}",
+                "bodyText": f"Rendered {n}",
+                "timelineItems": {"nodes": [{
+                    "createdAt": "2026-11-29T10:00:00Z",
+                    "label": {"name": "lane:sprite"},
+                    "actor": {"login": actor},
+                }]},
+            }
+        perms = {"reader_a": "read", "reader_b": "read", "maintainer": "write"}
+        result, calls, worked = self._run_tick(queue_issues, trust_views, perms)
+        self.assertEqual(result, "pr")
+        self.assertEqual(worked[0]["number"], 20)
+        self.assertEqual(worked[0]["title"], "Verified 20")
+        self.assertEqual(worked[0]["body"], "Rendered 20")
+        # Depth 20 with 3 unique labellers: 1 queue + 2 GraphQL chunks + 3 permission GETs = 6 calls.
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(sum(1 for _, p in calls if p == "/graphql"), 2)
+        self.assertEqual(sum(1 for _, p in calls if "/collaborators/" in p), 3)
+
 
 class VisibleText(unittest.TestCase):
     def test_drops_what_a_reader_cannot_see(self):

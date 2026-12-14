@@ -584,23 +584,21 @@ def tick(cfg=None):
             print("queue empty; back to sleep", file=sys.stderr)
             return "idle"
         issue = None
-        for candidate in queue:  # one ticket per tick, oldest trusted first
-            why_not = gh.untrusted_reason(candidate["number"], cfg.label)
-            if why_not is None:
-                issue = candidate
+        for offset in range(0, len(queue), 10):  # one ticket per tick, oldest trusted first
+            chunk = queue[offset:offset + 10]
+            gh.prefetch_trust_views([candidate["number"] for candidate in chunk])
+            for candidate in chunk:
+                why_not = gh.untrusted_reason(candidate["number"], cfg.label)
+                if why_not is None:
+                    issue = candidate
+                    break
+                print(f"skipping #{candidate['number']}: {why_not}", file=sys.stderr)
+            if issue is not None:
                 break
-            print(f"skipping #{candidate['number']}: {why_not}", file=sys.stderr)
         if issue is None:
             print("no trusted issue in the queue; back to sleep", file=sys.stderr)
             return "idle"
-        # Re-read the issue and re-check it, so the text the agent gets is the
-        # text the trust gate passed.
-        issue = gh.call("GET", f"/repos/{cfg.repo}/issues/{issue['number']}")
-        late = gh.untrusted_reason(issue["number"], cfg.label)
-        if late is not None:
-            print(f"skipping #{issue['number']}: {late}", file=sys.stderr)
-            return "idle"
-        # The agent reads GitHub's own rendered text, i.e. what the labeller saw.
+        # The agent reads GitHub's own rendered text from the verified GraphQL snapshot.
         issue = dict(issue, title=gh.visible["title"], body=gh.visible["body"])
         try:
             work_one(cfg, gh, issue, deadline)
