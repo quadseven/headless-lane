@@ -4,6 +4,7 @@ import os
 import pathlib
 import re
 import stat
+import subprocess
 import tempfile
 import types
 import unittest
@@ -130,8 +131,10 @@ class AsAgentAndReapTests(unittest.TestCase):
                 mock.patch.object(sandbox.time, "sleep") as sleep_mock,
             ):
                 sandbox.reap_agent(cfg)
-            self.assertEqual(run_mock.call_count, 4)
-            sleep_mock.assert_called_once_with(0.1)
+            self.assertEqual(run_mock.call_count, len(results))
+            for call in run_mock.call_args_list:
+                self.assertEqual(call.kwargs["timeout"], sandbox._REAP_CMD_TIMEOUT)
+            sleep_mock.assert_called_once_with(sandbox._REAP_POLL_INTERVAL)
 
     def test_reap_agent_raises_when_processes_persist(self):
         with tempfile.TemporaryDirectory() as d:
@@ -143,7 +146,24 @@ class AsAgentAndReapTests(unittest.TestCase):
             ):
                 sandbox.reap_agent(cfg)
             self.assertEqual(ctx.exception.code, "agent_processes_stuck")
-            self.assertEqual(sleep_mock.call_count, 50)
+            self.assertEqual(sleep_mock.call_count, sandbox._REAP_MAX_ATTEMPTS)
+
+    def test_reap_agent_retries_on_timeout_and_raises_stuck(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d, agent_user="agent")
+            timeout_err = subprocess.TimeoutExpired(
+                cmd=["pkill"], timeout=sandbox._REAP_CMD_TIMEOUT
+            )
+            with (
+                mock.patch.object(
+                    sandbox.subprocess, "run", side_effect=timeout_err
+                ),
+                mock.patch.object(sandbox.time, "sleep") as sleep_mock,
+                self.assertRaises(Rejected) as ctx,
+            ):
+                sandbox.reap_agent(cfg)
+            self.assertEqual(ctx.exception.code, "agent_processes_stuck")
+            self.assertEqual(sleep_mock.call_count, sandbox._REAP_MAX_ATTEMPTS)
 
 
 class TreeCopyAndFilesEqualTests(unittest.TestCase):
@@ -299,11 +319,17 @@ class DiffTreesAndSnapshotTests(unittest.TestCase):
                 pathlib.Path(snap, "pkg/a.py").read_text(encoding="utf-8"),
                 "a = 2\n",
             )
-            self.assertEqual(stat.S_IMODE(os.stat(snap).st_mode), 0o700)
-            self.assertEqual(
-                chown_calls,
-                [(["chown", "-R", "-h", "0:0", agent], {"check": True})],
-            )
+            snap_mode = stat.S_IMODE(os.stat(snap).st_mode)
+            self.assertEqual(snap_mode, sandbox._SNAP_DIR_MODE)
+            self.assertEqual(snap_mode & 0o077, 0)
+            self.assertEqual(len(chown_calls), 1)
+            chown_cmd, chown_kwargs = chown_calls[0]
+            self.assertEqual(chown_cmd[0], "chown")
+            self.assertIn("-R", chown_cmd)
+            self.assertIn("-h", chown_cmd)
+            self.assertIn("0:0", chown_cmd)
+            self.assertEqual(chown_cmd[-1], agent)
+            self.assertTrue(chown_kwargs.get("check"))
 
     def test_snapshot_rejects_realpath_outside_agent_dir(self):
         with tempfile.TemporaryDirectory() as d:

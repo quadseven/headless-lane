@@ -29,6 +29,11 @@ from .sprite import SOCK
 
 # -- running things as the agent user -----------------------------------------
 
+_REAP_MAX_ATTEMPTS = 50
+_REAP_POLL_INTERVAL = 0.1
+_REAP_CMD_TIMEOUT = 10
+_SNAP_DIR_MODE = 0o700
+
 
 def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
     """Run a shell command as the unprivileged agent user, scrubbed environment.
@@ -108,16 +113,26 @@ def reap_agent(cfg):
         return
     pkill_cmd = ["pkill", "-KILL", "-u", cfg.agent_user]
     pgrep_cmd = ["pgrep", "-u", cfg.agent_user]
-    for _ in range(50):
-        subprocess.run(  # noqa: S603, RUF100
-            pkill_cmd, check=False, capture_output=True
-        )
-        probe = subprocess.run(  # noqa: S603, RUF100
-            pgrep_cmd, check=False, capture_output=True
-        )
+    for _ in range(_REAP_MAX_ATTEMPTS):
+        try:
+            subprocess.run(  # noqa: S603, RUF100
+                pkill_cmd,
+                check=False,
+                capture_output=True,
+                timeout=_REAP_CMD_TIMEOUT,
+            )
+            probe = subprocess.run(  # noqa: S603, RUF100
+                pgrep_cmd,
+                check=False,
+                capture_output=True,
+                timeout=_REAP_CMD_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            time.sleep(_REAP_POLL_INTERVAL)
+            continue
         if probe.returncode != 0:
             return
-        time.sleep(0.1)
+        time.sleep(_REAP_POLL_INTERVAL)
     raise Rejected("agent processes would not die", code="agent_processes_stuck")
 
 
@@ -241,10 +256,10 @@ def snapshot(agent_dir, work, snap):
     if os.geteuid() == 0:
         chown_cmd = ["chown", "-R", "-h", "0:0", agent_dir]
         subprocess.run(chown_cmd, check=True)  # noqa: S603, RUF100
-    os.chmod(agent_dir, 0o700)
+    os.chmod(agent_dir, _SNAP_DIR_MODE)
     changed, deleted = diff_trees(agent_dir, work)
     shutil.rmtree(snap, ignore_errors=True)
-    os.makedirs(snap, mode=0o700)
+    os.makedirs(snap, mode=_SNAP_DIR_MODE)
     real_agent = os.path.realpath(agent_dir)
     for rel in changed:
         real = os.path.realpath(os.path.join(agent_dir, rel))
