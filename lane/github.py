@@ -4,7 +4,9 @@ The App key never leaves the lane's persistent volume. Each tick mints a
 one-hour installation token, scoped by GitHub to the installed repository.
 """
 
+import atexit
 import base64
+import contextlib
 import gzip
 import http.client
 import json
@@ -33,10 +35,8 @@ def _pool_map() -> dict:
 
 
 def _close_conn(conn) -> None:
-    try:
+    with contextlib.suppress(OSError, http.client.HTTPException):
         conn.close()
-    except Exception:
-        pass
 
 
 def _evict_conn(key: tuple[str, int], conn=None) -> None:
@@ -54,6 +54,9 @@ def _close_thread_pool() -> None:
     for conn, _ in list(conns.values()):
         _close_conn(conn)
     conns.clear()
+
+
+atexit.register(_close_thread_pool)
 
 
 def _uses_https_proxy(parsed) -> bool:
@@ -132,6 +135,24 @@ def _pooled_https_request(
     return 0, b""
 
 
+def _opener_request(
+    open_fn,
+    url: str,
+    method: str,
+    headers: dict[str, str],
+    data: bytes | None,
+    timeout: float = _TIMEOUT,
+) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=data, method=method)  # noqa: S310 - https enforced by caller
+    for key, value in headers.items():
+        req.add_header(key, value)
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            return 200, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+
+
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
@@ -198,18 +219,9 @@ class GitHub:
         if data is not None:
             headers["Content-Type"] = "application/json"
 
-        status_code = 200
         if self._opener is not None or _uses_https_proxy(parsed):
             open_fn = self._opener if self._opener is not None else urllib.request.urlopen
-            req = urllib.request.Request(url, data=data, method=method)  # noqa: S310 - https enforced above
-            for key, value in headers.items():
-                req.add_header(key, value)
-            try:
-                with open_fn(req, timeout=_TIMEOUT) as resp:
-                    raw = resp.read()
-            except urllib.error.HTTPError as err:
-                status_code = err.code
-                raw = err.read()
+            status_code, raw = _opener_request(open_fn, url, method, headers, data, timeout=_TIMEOUT)
         else:
             status_code, raw = _pooled_https_request(method, parsed, headers, data, timeout=_TIMEOUT)
 
