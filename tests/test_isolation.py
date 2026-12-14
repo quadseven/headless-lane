@@ -35,17 +35,17 @@ def _login_bytes(
     expires_at: int = 2000,
     plan: str = "max",
     extra_top: dict | None = None,
-    extra_oauth: dict | None = None,
+    extra_fields: dict | None = None,
 ) -> bytes:
     """Build a JSON login payload matching the shape checked by _is_newer_same_login."""
-    oauth = {
+    entry = {
         "sessionRef": "ref-abc",
         "subscriptionType": plan,
         "expiresAt": expires_at,
     }
-    if extra_oauth:
-        oauth.update(extra_oauth)
-    payload = {"claudeAiOauth": oauth}
+    if extra_fields:
+        entry.update(extra_fields)
+    payload = {"claudeAiOauth": entry}
     if extra_top:
         payload.update(extra_top)
     return json.dumps(payload).encode("utf-8")
@@ -549,8 +549,8 @@ class RefreshedLoginTests(unittest.TestCase):
                     _login_bytes(expires_at=3000, extra_top={"other": 1}),
                 ),
                 (
-                    "extra_oauth_key",
-                    _login_bytes(expires_at=3000, extra_oauth={"scope": "x"}),
+                    "extra_nested_key",
+                    _login_bytes(expires_at=3000, extra_fields={"scope": "x"}),
                 ),
                 ("invalid_json", b"{not-json"),
                 ("non_dict_json", b"[]"),
