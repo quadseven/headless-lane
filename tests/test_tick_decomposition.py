@@ -106,6 +106,7 @@ class WorkOneHelpers(unittest.TestCase):
     def test_run_agent_phase_reports_heartbeat_and_uses_remaining_time(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
+            agent_dir = os.path.join(d, "agent-dir")
             issue = {"number": 8, "title": "Title", "body": "Body"}
             entered = []
 
@@ -118,11 +119,11 @@ class WorkOneHelpers(unittest.TestCase):
                     unittest.mock.patch.object(tick, "run_agent", return_value="agent output") as mock_run, \
                     unittest.mock.patch.object(tick.report, "send") as send, \
                     unittest.mock.patch.object(tick.time, "time", return_value=100.0):
-                out = tick._run_agent_phase(cfg, "/tmp/agent-dir", issue, deadline=250.0)
+                out = tick._run_agent_phase(cfg, agent_dir, issue, deadline=250.0)
 
             self.assertEqual(out, "agent output")
             self.assertEqual(entered, [(cfg, 8)])
-            mock_run.assert_called_once_with(cfg, "/tmp/agent-dir", issue, 150)
+            mock_run.assert_called_once_with(cfg, agent_dir, issue, 150)
             send.assert_called_once_with(
                 cfg.report_url,
                 "heartbeat",
@@ -221,6 +222,7 @@ class WorkOneHelpers(unittest.TestCase):
     def test_publish_pull_request_happy_path_and_closing_keyword_rejection(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
+            work = os.path.join(d, "work")
             gh = unittest.mock.Mock()
             gh.token = "fresh-tok"
             gh.app_slug.return_value = "headless-lane"
@@ -234,7 +236,7 @@ class WorkOneHelpers(unittest.TestCase):
             with unittest.mock.patch.object(tick, "git") as mock_git, \
                     unittest.mock.patch.object(tick.report, "send") as send:
                 pr = tick._publish_pull_request(
-                    cfg, gh, issue, "/tmp/work", "main", "https://github.com/o/r.git", "lane/issue-5", "BODY"
+                    cfg, gh, issue, work, "main", "https://github.com/o/r.git", "lane/issue-5", "BODY"
                 )
 
             self.assertEqual(pr["number"], 99)
@@ -258,43 +260,44 @@ class WorkOneHelpers(unittest.TestCase):
                         cfg,
                         gh,
                         {"number": 5, "title": "Fixes #5"},
-                        "/tmp/work",
+                        work,
                         "main",
                         "https://github.com/o/r.git",
                         "lane/issue-5",
                         "BODY",
                     )
             self.assertEqual(ctx.exception.code, "title_closing_keyword")
-            mock_git.assert_called_once_with(["add", "--all"], "/tmp/work")
+            mock_git.assert_called_once_with(["add", "--all"], work)
 
     def test_work_one_orchestrates_all_phases_in_order(self):
-        cfg = _make_cfg("/tmp/unused")
-        gh = unittest.mock.Mock()
-        issue = {"number": 12, "title": "Fix pie", "html_url": "https://example.com/12"}
-        order = []
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            gh = unittest.mock.Mock()
+            issue = {"number": 12, "title": "Fix pie", "html_url": "https://example.com/12"}
+            order = []
 
-        def rec(name, result=None):
-            def _fn(*args, **kwargs):
-                order.append(name)
-                return result
-            return _fn
+            def rec(name, result=None):
+                def _fn(*args, **kwargs):
+                    order.append(name)
+                    return result
+                return _fn
 
-        with unittest.mock.patch.object(tick, "_claim_issue", side_effect=rec("claim")), \
-                unittest.mock.patch.object(
-                    tick,
-                    "_prepare_workspace",
-                    side_effect=rec("prepare", ("/w", "/a", "main", "https://r", "lane/issue-12")),
-                ), unittest.mock.patch.object(
-                    tick, "_run_agent_phase", side_effect=rec("agent", "plan-text")
-                ), unittest.mock.patch.object(
-                    tick, "_verify_and_build_pr_body", side_effect=rec("verify", "pr-body")
-                ), unittest.mock.patch.object(
-                    tick, "_publish_pull_request", side_effect=rec("publish", {"number": 77})
-                ):
-            pr = tick.work_one(cfg, gh, issue, deadline=9999.0)
+            with unittest.mock.patch.object(tick, "_claim_issue", side_effect=rec("claim")), \
+                    unittest.mock.patch.object(
+                        tick,
+                        "_prepare_workspace",
+                        side_effect=rec("prepare", ("/w", "/a", "main", "https://r", "lane/issue-12")),
+                    ), unittest.mock.patch.object(
+                        tick, "_run_agent_phase", side_effect=rec("agent", "plan-text")
+                    ), unittest.mock.patch.object(
+                        tick, "_verify_and_build_pr_body", side_effect=rec("verify", "pr-body")
+                    ), unittest.mock.patch.object(
+                        tick, "_publish_pull_request", side_effect=rec("publish", {"number": 77})
+                    ):
+                pr = tick.work_one(cfg, gh, issue, deadline=9999.0)
 
-        self.assertEqual(pr, {"number": 77})
-        self.assertEqual(order, ["claim", "prepare", "agent", "verify", "publish"])
+            self.assertEqual(pr, {"number": 77})
+            self.assertEqual(order, ["claim", "prepare", "agent", "verify", "publish"])
 
 
 class TickHelpers(unittest.TestCase):
