@@ -1424,7 +1424,8 @@ class ReasonCodes(unittest.TestCase):
         found_codes = set()
         raise_count = 0
         for rel, exc_names in (
-            ("tick.py", {"Rejected", "GitCommandError"}),
+            ("tick.py", {"Rejected"}),
+            ("gitops.py", {"GitCommandError"}),
             ("github.py", {"GitHubRequestError", "GitHubAPIError"}),
             ("prbody.py", {"InvalidPlan"}),
         ):
