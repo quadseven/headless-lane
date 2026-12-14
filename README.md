@@ -91,12 +91,13 @@ Everything is configuration read from the environment by `lane/config.py` and
 | `LANE_WORKDIR` | no | `/var/lib/headless-lane/work` | Directory for the lane's root-owned git clones |
 | `LANE_SANDBOX` | no | `/var/lib/headless-lane-sandbox` | Directory for the agent's plain-file copies |
 | `LANE_LOGIN_TEMPLATE` | no | `/var/lib/headless-lane/agent-login` | Root-owned copy of the agent's Claude login |
-| `LANE_CHECK_CMD` | no | `python3 -m unittest discover -s tests -t .` | Repository check command replayed by the lane |
+| `LANE_CHECK_CMD` | no | `python3 -P -m unittest discover -s tests -t .` | Repository check command replayed by the lane |
 | `LANE_AGENT_CMD` | no | `claude -p --output-format json --max-turns 40 --permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep --disallowedTools Bash,WebFetch,WebSearch,'Read(~/**)','Edit(~/**)','Write(~/**)'` | Coding agent command, fed the prompt on stdin |
 | `LANE_AGENT_USER` | no | `""` (same user; `deploy/setup.sh` defaults to `lane-agent`) | Unprivileged Unix user to run the agent and checks as |
 | `LANE_MAX_MINUTES` | no | `15` | Wall-clock cap in minutes for one ticket |
 | `LANE_HEARTBEAT_SECONDS` | no | `120.0` | Interval in seconds between agent heartbeat reports and status updates (`0` disables) |
 | `LANE_TICK_SECRET_PATH` | no | `/var/lib/headless-lane/tick-secret` | Path to the shared secret required by `POST /tick` |
+| `LANE_HEARTBEAT_SECONDS` | no | `120.0` | Interval in seconds between heartbeat reports during an active tick (`0` disables) |
 | `LANE_HOST` | no | `127.0.0.1` | Bind address for `lane/server.py` (the Sprite proxy reaches loopback) |
 | `LANE_PORT` | no | `8080` | Listen port for `lane/server.py` |
 

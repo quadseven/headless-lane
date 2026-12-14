@@ -49,7 +49,7 @@ def load(env=None) -> Config:
         workdir=e.get("LANE_WORKDIR", "/var/lib/headless-lane/work"),
         sandbox=e.get("LANE_SANDBOX", "/var/lib/headless-lane-sandbox"),
         login_template=e.get("LANE_LOGIN_TEMPLATE", "/var/lib/headless-lane/agent-login"),
-        check_cmd=e.get("LANE_CHECK_CMD", "python3 -m unittest discover -s tests -t ."),
+        check_cmd=e.get("LANE_CHECK_CMD", "python3 -P -m unittest discover -s tests -t ."),
         agent_cmd=e.get(
             "LANE_AGENT_CMD",
             "claude -p --output-format json --max-turns 40 --permission-mode acceptEdits"

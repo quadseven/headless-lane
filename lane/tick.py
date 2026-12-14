@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
 import shutil
 import stat
@@ -327,46 +328,132 @@ def sync_back(snap, work, changed, deleted):
     apply_changes(snap, work, changed, deleted)
 
 
-def split_changes(files):
+def split_changes(files, deleted=()):
     """Validate the change set; return (test files, other files)."""
     bad = [f for f in files if f.startswith(FORBIDDEN_PREFIXES)]
     if bad:
         raise Rejected("touched files the lane may not change: " + ", ".join(bad), code="forbidden_path_modified")
     tests = [f for f in files if f.startswith("tests/")]
     other = [f for f in files if not f.startswith("tests/")]
-    if not tests:
+    deleted_set = set(deleted)
+    if not any(f not in deleted_set for f in tests):
         raise Rejected("no test was written", code="missing_tests")
     if not other:
         raise Rejected("only tests changed; nothing was fixed", code="only_tests_changed")
     return tests, other
 
 
+_UNITTEST_SUMMARY = re.compile(
+    r"^-{70}\r?\n"
+    r"Ran (?P<ran>\d+) tests? in [0-9.]+s\r?\n"
+    r"\r?\n"
+    r"(?P<status>OK|FAILED|NO TESTS RAN)"
+    r"(?: \((?P<details>[^)\r\n]+)\))?\s*\Z",
+    re.M,
+)
+
+
+def parse_unittest_result(stderr):
+    """Parse unittest's final summary footer from stderr, or return None."""
+    match = _UNITTEST_SUMMARY.search(stderr or "")
+    if not match:
+        return None
+    counts = {
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "expected failures": 0,
+        "unexpected successes": 0,
+    }
+    details = match.group("details")
+    if details:
+        for part in details.split(","):
+            key, sep, val = part.strip().partition("=")
+            if not (sep and key in counts and val.isdigit()):
+                return None
+            counts[key] = int(val)
+    return {
+        "ran": int(match.group("ran")),
+        "status": match.group("status"),
+        "failures": counts["failures"],
+        "errors": counts["errors"],
+        "skipped": counts["skipped"],
+        "expected_failures": counts["expected failures"],
+        "unexpected_successes": counts["unexpected successes"],
+    }
+
+
+def _validate_red_result(red, red_res):
+    """Verify that the red check failed cleanly with real unittest failures."""
+    if red.returncode == 0:
+        raise Rejected("the new tests pass without the fix, so they prove nothing", code="tests_pass_on_base")
+    if red_res is None:
+        raise Rejected("red check did not emit a parseable unittest summary", code="red_check_invalid")
+    if red_res["ran"] == 0:
+        raise Rejected("red check ran 0 unittest cases", code="red_check_invalid")
+    if red_res["status"] != "FAILED" or (
+        red_res["failures"] + red_res["errors"] + red_res["unexpected_successes"] == 0
+    ):
+        raise Rejected("red check did not record a unittest failure", code="red_check_invalid")
+    if red_res["skipped"] > 0:
+        raise Rejected("red check skipped tests", code="red_check_invalid")
+
+
+def _validate_green_result(green, green_res, red_res):
+    """Verify that the green check passed cleanly without losing or skipping tests."""
+    if green.returncode != 0:
+        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
+        raise Rejected("checks fail with the fix (log kept on the lane)", code="checks_failed")
+    if green_res is None:
+        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
+        raise Rejected("green check did not emit a parseable unittest summary", code="green_check_invalid")
+    if green_res["ran"] == 0:
+        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
+        raise Rejected("green check ran 0 unittest cases", code="green_check_invalid")
+    if green_res["status"] != "OK":
+        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
+        raise Rejected("green check did not record a clean unittest pass", code="green_check_invalid")
+    if green_res["skipped"] > 0 or green_res["expected_failures"] > 0:
+        raise Rejected("green check had skipped or expected-failure tests", code="green_check_invalid")
+    if green_res["ran"] < red_res["ran"]:
+        raise Rejected("green check ran fewer tests than red check", code="green_check_invalid")
+
+
 def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout):
     """The new tests must fail on the base tree and the whole check must pass after.
 
     Both runs execute agent-written code, so both run as the agent user in
-    throwaway copies built from the lane's clone plus the root-owned snapshot.
+    randomized opaque throwaway directories (``check-<24-hex>`` via
+    ``secrets.token_hex(12)``) built from the lane's clone plus the root-owned
+    snapshot.
     """
-    def run_in(copy_name, files, gone):
-        tree = os.path.join(cfg.sandbox, copy_name)
+    deleted_set = set(deleted)
+    red_changed = [f for f in tests if f not in deleted_set]
+    red_deleted = [f for f in tests if f in deleted_set]
+    if not red_changed:
+        raise Rejected("no test was added or modified", code="missing_tests")
+
+    def run_in(files, gone):
+        tree = os.path.join(cfg.sandbox, f"check-{secrets.token_hex(12)}")
         tree_copy(work, tree)
         try:
             apply_changes(snap, tree, files, gone)
             if cfg.agent_user:
                 subprocess.run(["chown", "-R", cfg.agent_user, tree], check=True)
-            check = ("export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1; "
+            check = ("export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 "
+                     "PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1; "
                      + cfg.check_cmd)
             return as_agent(cfg, check, tree, timeout, offline=True)
         finally:
             shutil.rmtree(tree, ignore_errors=True)
 
-    red = run_in(os.path.basename(work) + ".red", tests, [])
-    if red.returncode == 0:
-        raise Rejected("the new tests pass without the fix, so they prove nothing", code="tests_pass_on_base")
-    green = run_in(os.path.basename(work) + ".green", changed, deleted)
-    if green.returncode != 0:
-        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
-        raise Rejected("checks fail with the fix (log kept on the lane)", code="checks_failed")
+    red = run_in(red_changed, red_deleted)
+    red_res = parse_unittest_result(red.stderr)
+    _validate_red_result(red, red_res)
+
+    green = run_in(changed, deleted)
+    green_res = parse_unittest_result(green.stderr)
+    _validate_green_result(green, green_res, red_res)
 
 
 # -- the coding agent --------------------------------------------------------
@@ -588,7 +675,7 @@ def work_one(cfg, gh, issue, deadline):
     snap = work + ".snap"
     changed, deleted = snapshot(agent_dir, work, snap)  # agent processes are reaped
     shutil.rmtree(agent_dir, ignore_errors=True)
-    tests, other = split_changes(changed + deleted)
+    tests, other = split_changes(changed + deleted, deleted)
     prove_red_green(cfg, work, snap, changed, deleted, tests, min(300, left()))
     say("red", f"#{n}: new test fails on the base commit ({', '.join(tests)})")
     say("green", f"#{n}: all checks pass with the fix ({', '.join(other)})")
@@ -685,7 +772,7 @@ def tick(cfg=None):
                 work_one(cfg, gh, issue, deadline)
                 status_mod.finish_tick(cfg.workdir, outcome="pr", issue_number=issue["number"])
                 return "pr"
-            except (Rejected, subprocess.TimeoutExpired, RuntimeError, ValueError) as err:
+            except (Rejected, subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as err:
                 print(f"stopped on #{issue['number']}: {err!r}", file=sys.stderr)  # full detail: lane log only
                 code, summary = status_mod.classify_error(err)
                 report.send(cfg.report_url, "error", f"#{issue['number']}: stopped ({code}): {summary}", cfg.repo)
