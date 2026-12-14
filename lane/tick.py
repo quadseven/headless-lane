@@ -30,9 +30,9 @@ from . import prbody, report
 from . import status as status_mod
 from .github import GitHub
 from .sanitize import visible
+from .sprite import SOCK, hold
 
 FORBIDDEN_PREFIXES = (".github/", "lane/", "deploy/")
-SOCK = "/.sprite/api.sock"
 
 
 class Rejected(Exception):
@@ -49,39 +49,6 @@ class GitCommandError(RuntimeError):
     def __init__(self, message: str, code: str = "git_error"):
         super().__init__(message)
         self.code = code
-
-
-# -- keep the Sprite awake while a ticket is in flight (Tasks API) -----------
-
-@contextlib.contextmanager
-def hold(name="headless-lane"):
-    if not os.path.exists(SOCK):
-        yield
-        return
-    stop = threading.Event()
-
-    def api(method, path, body=None):
-        cmd = ["curl", "-s", "--unix-socket", SOCK, "-X", method, "http://sprite" + path]
-        if body is not None:
-            cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-        try:  # the hold is a courtesy: a slow Sprite API never fails a tick
-            subprocess.run(cmd, capture_output=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired) as err:
-            print(f"sprite task {method} {path}: {err!r}", file=sys.stderr)
-
-    api("POST", "/v1/tasks", {"name": name, "expire": "5m"})
-
-    def beat():
-        while not stop.wait(60):
-            api("PUT", f"/v1/tasks/{name}", {"expire": "5m"})
-
-    t = threading.Thread(target=beat, daemon=True)
-    t.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        api("DELETE", f"/v1/tasks/{name}")
 
 
 @contextlib.contextmanager
