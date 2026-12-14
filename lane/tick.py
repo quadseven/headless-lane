@@ -29,6 +29,7 @@ from . import config as config_mod
 from . import prbody, report
 from . import status as status_mod
 from .github import GitHub
+from .sanitize import visible
 
 FORBIDDEN_PREFIXES = (".github/", "lane/", "deploy/")
 SOCK = "/.sprite/api.sock"
@@ -595,23 +596,6 @@ def keep_refreshed_login(cfg):
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
     os.replace(tmp, dst)
-
-
-def visible(text) -> str:
-    """Only what the maintainer saw when labelling.
-
-    Drops HTML comments, raw HTML tags and <details> blocks, and keeps only
-    characters that render (no format, private-use or unassigned code points).
-    """
-    import re
-    import unicodedata
-    text = str(text or "")
-    text = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
-    text = re.sub(r"<details\b.*?(</details>|$)", "", text, flags=re.S | re.I)
-    text = re.sub(r"</?[A-Za-z][^>]*>", "", text)
-    text = "".join(ch for ch in text if ch in "\n\t"
-                   or unicodedata.category(ch) not in ("Cc", "Cf", "Co", "Cn", "Cs"))
-    return text.strip()
 
 
 def run_agent(cfg, agent_dir, issue, timeout):

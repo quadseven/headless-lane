@@ -10,7 +10,6 @@ import contextlib
 import gzip
 import http.client
 import json
-import re
 import ssl
 import subprocess
 import threading
@@ -19,6 +18,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+
+from .sanitize import HIDDEN  # noqa: F401 - re-exported for backwards compatibility
+from .sanitize import hidden_markup as _hidden_markup
 
 _TIMEOUT = 30
 _IDLE_TTL = 45.0
@@ -380,15 +382,6 @@ def _graphql_repository(data):
             code="github_api_error",
         )
     return {}
-
-HIDDEN = re.compile(r"<!--|<details\b|<summary\b|<[A-Za-z][^>]*\bhidden\b|\[[^\]]*\]:\s*\S", re.I)
-
-
-def _hidden_markup(raw: str):
-    """Refuse markdown that renders text a reader cannot see at a glance."""
-    if HIDDEN.search(raw) or any(0xE0000 <= ord(c) <= 0xE007F or c in "\u200b\u200c\u200d\u2060\ufeff" for c in raw):
-        return "body hides text (comments, collapsed blocks or invisible characters)"
-    return None
 
 
 def _edited_after(issue, nodes, labelled_at):
