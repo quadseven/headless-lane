@@ -975,6 +975,31 @@ class Trust(unittest.TestCase):
         reason = self.gh(self.issue(), permission="read").untrusted_reason(1, "lane:sprite")
         self.assertIn("no write access", reason)
 
+    def test_refuses_issue_without_matching_label_event(self):
+        """untrusted_reason returns 'no label event' when timeline lacks the label."""
+        for nodes in (
+            [],
+            [{"createdAt": "2026-11-29T10:00:00Z", "label": {"name": "other"},
+              "actor": {"login": "maintainer"}}],
+        ):
+            with self.subTest(nodes=nodes):
+                issue = {"lastEditedAt": None, "timelineItems": {"nodes": nodes}}
+                self.assertEqual(
+                    self.gh(issue).untrusted_reason(1, "lane:sprite"),
+                    "no label event",
+                )
+
+    def test_refuses_label_event_with_unknown_actor(self):
+        """_labeller_reason returns 'label applied by an unknown actor' when login is empty."""
+        for actor in (None, {}, {"login": ""}):
+            with self.subTest(actor=actor):
+                issue = self.issue()
+                issue["timelineItems"]["nodes"][0]["actor"] = actor
+                self.assertEqual(
+                    self.gh(issue).untrusted_reason(1, "lane:sprite"),
+                    "label applied by an unknown actor",
+                )
+
     def test_caches_collaborator_permission_per_instance(self):
         perm_calls = []
 
