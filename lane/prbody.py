@@ -21,37 +21,33 @@ class InvalidPlan(ValueError):
 def last_json_object(text: str):
     """The last {...} object in the agent's final message, or None."""
     decoder = json.JSONDecoder()
-    best = None
-    for start in [i for i, ch in enumerate(text) if ch == "{"]:
+    last_dict = None
+    last_plan = None
+    for start, ch in enumerate(text):
+        if ch != "{":
+            continue
         try:
             value, _ = decoder.raw_decode(text, start)
         except ValueError:
             continue
         if isinstance(value, dict):
-            best = value  # later starts win; nested objects are skipped below
-    if best is not None and not ({"why", "summary"} & best.keys()):
-        # the last parsed object was nested inside the plan; find the outer one
-        for start in [i for i, ch in enumerate(text) if ch == "{"]:
-            try:
-                value, _ = decoder.raw_decode(text, start)
-            except ValueError:
-                continue
-            if isinstance(value, dict) and {"why", "summary"} & value.keys():
-                best = value
-    return best
+            last_dict = value
+            if {"why", "summary"} & value.keys():
+                last_plan = value
+    return last_plan if last_plan is not None else last_dict
 
 
 CLOSING = re.compile(
     r"\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\b\s*:?\s*"
-    r"(https?://\S+|([\w.-]+/[\w.-]+)?#\d|GH-\d)", re.I)
+    r"(https?://\S+|([\w.-]+/[\w.-]+)?#\d|GH-\d)", re.IGNORECASE)
 
 
 def neutral(text) -> str:
     """Agent prose may not reference issues: GitHub links or closes on those."""
     text = str(text).strip()
     text = re.sub(r"https?://\S*github\.com/\S+/(issues|pull)/\d+\S*", "(link removed)", text,
-                  flags=re.I)
-    text = re.sub(r"\bGH-(\d+)", r"issue \1", text, flags=re.I)
+                  flags=re.IGNORECASE)
+    text = re.sub(r"\bGH-(\d+)", r"issue \1", text, flags=re.IGNORECASE)
     return re.sub(r"([\w.-]+/[\w.-]+)?#(\d+)", r"issue \2", text)
 
 
@@ -81,8 +77,10 @@ def render(issue_number: int, plan: dict) -> str:
         f"Size: {size}", "",
         "## Out of scope", "", out_of_scope, "",
         f"Refs #{issue_number}", "",
-        "Opened by headless-lane, a coding-agent worker lane running on a Fly.io Sprite."
-        " It never merges; a person reviews and merges.",
+        (
+            "Opened by headless-lane, a coding-agent worker lane running on a Fly.io Sprite."
+            " It never merges; a person reviews and merges."
+        ),
     ]
     text = "\n".join(body)
     if CLOSING.search(text):
