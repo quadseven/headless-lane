@@ -16,7 +16,7 @@ import urllib.error
 from http.server import ThreadingHTTPServer
 
 from lane import config, prbody, report, server, status, tick
-from lane.github import GitHub, app_jwt, pick_unclaimed
+from lane.github import GitHub, GitHubAPIError, app_jwt, pick_unclaimed
 
 PLAN = {
     "why": "A 13 lb turkey needs 4 days, not 3.",
@@ -687,6 +687,47 @@ class Trust(unittest.TestCase):
                 gh.prefetch_trust_views(bad)
         self.assertEqual(calls, [])
 
+    def test_prefetch_trust_views_raises_on_graphql_errors_without_repository(self):
+        cases = [
+            ("data_null", {"data": None, "errors": [{"message": "API rate limit exceeded"}]}),
+            ("repository_null", {"data": {"repository": None}, "errors": [{"message": "Could not resolve to a Repository"}]}),
+            ("repository_missing", {"data": {}, "errors": [{"message": "Something went wrong"}]}),
+        ]
+        for name, payload in cases:
+            with self.subTest(case=name):
+                gh = GitHub("https://api.example", "o/r")
+                gh.call = lambda *args, p=payload, **kwargs: p
+                with self.assertRaises(GitHubAPIError) as ctx:
+                    gh.prefetch_trust_views([1, 2])
+                self.assertEqual(ctx.exception.code, "github_api_error")
+                self.assertIn(payload["errors"][0]["message"], str(ctx.exception))
+                self.assertEqual(gh._trust_views, {})
+
+    def test_prefetch_trust_views_preserves_partial_results_when_repository_present(self):
+        gh = GitHub("https://api.example", "o/r")
+        valid_issue = self.issue()
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                return {
+                    "data": {"repository": {"i0": valid_issue, "i1": None}},
+                    "errors": [{"type": "NOT_FOUND", "message": "Could not resolve to an Issue"}],
+                }
+            return {"permission": "write"}
+
+        gh.call = call
+        gh.prefetch_trust_views([1, 2])
+        self.assertIsNone(gh.untrusted_reason(1, "lane:sprite"))
+        self.assertEqual(gh.untrusted_reason(2, "lane:sprite"), "issue not readable")
+
+    def test_trust_view_raises_on_graphql_errors_without_repository(self):
+        gh = GitHub("https://api.example", "o/r")
+        gh.call = lambda *args, **kwargs: {"data": None, "errors": [{"message": "API rate limit exceeded"}]}
+        with self.assertRaises(GitHubAPIError) as ctx:
+            gh.untrusted_reason(1, "lane:sprite")
+        self.assertEqual(ctx.exception.code, "github_api_error")
+        self.assertIn("API rate limit exceeded", str(ctx.exception))
+
 
 class TickDispatch(unittest.TestCase):
     def _run_tick(self, queue_issues, trust_views, perms):
@@ -1022,10 +1063,10 @@ class ReasonCodes(unittest.TestCase):
                         self.fail(f"missing explicit code at {rel}:{node.lineno}")
                     self.assertIn(code, status.FAILURE_REASONS, f"unlisted code {code} at {rel}:{node.lineno}")
                     found_codes.add(code)
-        # 30 Rejected + 1 GitCommandError + 3 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 37
-        # (agent_created_git_path, agent_created_symlink, missing_tests, red_check_invalid, and green_check_invalid
-        # are raised at multiple sites -> 27 distinct codes)
-        self.assertEqual(raise_count, 37)
+        # 30 Rejected + 1 GitCommandError + 3 GitHubRequestError + 2 GitHubAPIError + 2 InvalidPlan = 38
+        # (agent_created_git_path, agent_created_symlink, missing_tests, red_check_invalid, green_check_invalid,
+        # and github_api_error are raised at multiple sites -> 27 distinct codes)
+        self.assertEqual(raise_count, 38)
         self.assertEqual(len(found_codes), 27)
 
     def test_prbody_errors_classify_as_pr_plan_rejections_not_internal_error(self):

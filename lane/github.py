@@ -155,7 +155,7 @@ class GitHub:
             q = f"query($o:String!,$n:String!){{repository(owner:$o,name:$n){{{fields}}}}}"
             data = self.call("POST", "/graphql", body={"query": q, "variables": {
                 "o": owner, "n": name}})
-            repo = ((data or {}).get("data") or {}).get("repository") or {}
+            repo = _graphql_repository(data)
             for alias, num in aliases:
                 self._trust_views[num] = repo.get(alias)
 
@@ -164,7 +164,7 @@ class GitHub:
         q = f"query($o:String!,$n:String!,$i:Int!){{repository(owner:$o,name:$n){{issue(number:$i){{{_TRUST_FIELDS}}}}}}}"
         data = self.call("POST", "/graphql", body={"query": q, "variables": {
             "o": owner, "n": name, "i": number}})
-        return (((data or {}).get("data") or {}).get("repository") or {}).get("issue")
+        return _graphql_repository(data).get("issue")
 
     def _labeller_reason(self, event):
         actor = (event.get("actor") or {}).get("login", "")
@@ -203,6 +203,21 @@ _TRUST_FIELDS = (
     "... on LabeledEvent{createdAt label{name} actor{login}} "
     "... on RenamedTitleEvent{createdAt}}}"
 )
+
+
+def _graphql_repository(data):
+    """Extract data.repository from a GraphQL response, surfacing errors when missing/null."""
+    payload = data if isinstance(data, dict) else {}
+    gql_data = payload.get("data")
+    repo = gql_data.get("repository") if isinstance(gql_data, dict) else None
+    if isinstance(repo, dict):
+        return repo
+    if payload.get("errors"):
+        raise GitHubAPIError(
+            f"GitHub POST /graphql -> errors: {str(payload['errors'])[:300]}",
+            code="github_api_error",
+        )
+    return {}
 
 HIDDEN = re.compile(r"<!--|<details\b|<summary\b|<[A-Za-z][^>]*\bhidden\b|\[[^\]]*\]:\s*\S", re.I)
 
