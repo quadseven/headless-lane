@@ -316,7 +316,7 @@ class TickHelpers(unittest.TestCase):
             self.assertIsNotNone(lock2)
             lock2.close()
 
-    def test_select_trusted_issue_chunks_skips_and_clears_trusted_skip(self):
+    def test_select_eligible_issue_chunks_skips_and_clears_previous_skip(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
             # Pre-seed an older skip for issue 12 so we verify clear_skip removes it
@@ -329,7 +329,7 @@ class TickHelpers(unittest.TestCase):
 
             with unittest.mock.patch.object(tick.report, "send"), \
                     unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
-                issue, skipped, last_skip = tick._select_trusted_issue(cfg, gh, queue)
+                issue, skipped, last_skip = tick._select_eligible_issue(cfg, gh, queue)
 
             self.assertEqual(issue, {"number": 12})
             self.assertEqual(skipped, set(range(1, 12)))
@@ -341,7 +341,7 @@ class TickHelpers(unittest.TestCase):
             )
             self.assertNotIn("12", status.load(d)["reported_skips"])
 
-    def test_select_trusted_issue_returns_none_when_all_untrusted(self):
+    def test_select_eligible_issue_returns_none_when_all_untrusted(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
             queue = [{"number": 1}, {"number": 2}]
@@ -350,7 +350,7 @@ class TickHelpers(unittest.TestCase):
 
             with unittest.mock.patch.object(tick.report, "send"), \
                     unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
-                issue, skipped, last_skip = tick._select_trusted_issue(cfg, gh, queue)
+                issue, skipped, last_skip = tick._select_eligible_issue(cfg, gh, queue)
 
             self.assertIsNone(issue)
             self.assertEqual(skipped, {1, 2})

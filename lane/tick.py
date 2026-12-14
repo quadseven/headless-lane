@@ -815,8 +815,8 @@ def _acquire_tick_lock(workdir: str):
     return lock
 
 
-def _select_trusted_issue(cfg, gh, queue):
-    """Return (issue_or_none, skipped_numbers, last_skip) for the oldest trusted ticket."""
+def _select_eligible_issue(cfg, gh, queue):
+    """Return (issue_or_none, skipped_numbers, last_skip) for the oldest eligible ticket."""
     skipped_numbers = set()
     last_skip = (None, None, None)
     for offset in range(0, len(queue), _TRUST_PREFETCH_CHUNK):  # one ticket per tick, oldest trusted first
@@ -903,7 +903,7 @@ def tick(cfg=None):
                 return _finish_idle_tick(
                     cfg, set(), (None, None, None), "queue empty; back to sleep"
                 )
-            issue, skipped_numbers, last_skip = _select_trusted_issue(cfg, gh, queue)
+            issue, skipped_numbers, last_skip = _select_eligible_issue(cfg, gh, queue)
             if issue is None:
                 return _finish_idle_tick(
                     cfg,
