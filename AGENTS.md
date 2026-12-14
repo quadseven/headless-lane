@@ -6,6 +6,24 @@ This repo follows the fleet rules, version 1.4.0. Sessions with the fleet plugin
 When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` below in the same PR, plus a regression test or check where code can catch it. When this file or `README.md` is wrong, stale or missing a needed step (a wrong name, a dead path, a command that fails, a status no longer true), fix it in the same PR and update its "Last checked against the code" date when it has one. File an improvement outside the task as a ticket under the repo's epic.
 <!-- END fleet-rules -->
 
+## Repo layout
+
+- `lane/`: worker lane runtime and HTTP server (`lane/config.py`, `lane/github.py`, `lane/prbody.py`, `lane/report.py`, `lane/server.py`, `lane/tick.py`).
+- `deploy/`: host setup, GitHub App manifest, and issue seeding (`deploy/setup.sh`, `deploy/seed.py`, `deploy/app-manifest.json`).
+- `kitchen/`: small demo codebase used by starter issues.
+- `tests/`: `unittest` suite covering the lane runtime, `kitchen/`, and doc-sync regression checks.
+
+## Checks and tests
+
+- Full test suite: `python3 -m unittest discover -s tests -t .`
+- Demo smoke check: `python3 -m kitchen 12 8`
+
+## Lane guardrails and conventions
+
+- Automated lane ticks cannot modify `.github/`, `lane/`, or `deploy/` (`FORBIDDEN_PREFIXES` in `lane/tick.py`).
+- Pull requests opened by the lane reference issues with `Refs #N` (never closing keywords) and never auto-merge (`lane/prbody.py`, `lane/tick.py`).
+- Keep `README.md` in sync with `lane/config.py`, `lane/server.py`, and repository paths (enforced by `tests/test_readme_doc.py`), and keep `AGENTS.md` in sync with repository paths, `lane/config.py`, and `lane/tick.py` (enforced by `tests/test_agents_doc.py`).
+
 ## Pitfalls
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.

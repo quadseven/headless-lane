@@ -1,14 +1,21 @@
+import ast
 import base64
+import http.client
 import io
 import json
 import os
 import pathlib
+import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
+import urllib.error
+from http.server import ThreadingHTTPServer
 
-from lane import config, prbody, server, tick
+from lane import config, prbody, report, server, status, tick
 from lane.github import GitHub, app_jwt, pick_unclaimed
 
 PLAN = {
@@ -628,6 +635,364 @@ class AppToken(unittest.TestCase):
             ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature",
                                  sig_file], input=f"{head}.{claims}".encode(), capture_output=True)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+
+class StatusPersistence(unittest.TestCase):
+    def test_persists_atomically_with_mode_0600_and_no_temp_leftovers(self):
+        with tempfile.TemporaryDirectory() as d:
+            status.start_tick(d, stage="queue")
+            path = status.status_path(d)
+            self.assertTrue(os.path.isfile(path))
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual([f for f in os.listdir(d) if f.startswith(".status.")], [])
+
+            active = status.update_active(d, issue_number=17, stage="agent")
+            self.assertTrue(active["busy"])
+            self.assertEqual(active["active"]["issue_number"], 17)
+            self.assertEqual(active["active"]["stage"], "agent")
+            self.assertIsNotNone(active["active"]["started_at"])
+            self.assertIsNotNone(active["active"]["last_heartbeat_at"])
+
+            done = status.finish_tick(d, outcome="stopped", issue_number=17, reason_code="missing_tests")
+            self.assertFalse(done["busy"])
+            self.assertIsNone(done["active"]["issue_number"])
+            self.assertEqual(done["last"]["outcome"], "stopped")
+            self.assertEqual(done["last"]["issue_number"], 17)
+            self.assertEqual(done["last"]["reason_code"], "missing_tests")
+            self.assertEqual(done["last"]["reason_summary"], status.FAILURE_REASONS["missing_tests"])
+            self.assertIsNotNone(done["last"]["finished_at"])
+
+            reloaded = status.load(d)
+            self.assertEqual(reloaded, done)
+
+    def test_recovers_cleanly_from_missing_or_corrupt_status_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            fresh = status.load(os.path.join(d, "missing"))
+            self.assertFalse(fresh["busy"])
+            self.assertIsNone(fresh["last"]["outcome"])
+            pathlib.Path(d, status.STATUS_FILENAME).write_text("{not valid json")
+            recovered = status.load(d)
+            self.assertFalse(recovered["busy"])
+            self.assertEqual(recovered["reported_skips"], {})
+
+
+class StatusEndpoint(unittest.TestCase):
+    def _serve(self, cfg):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(cfg))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, t
+
+    def _get(self, port, path, secret=None):
+        headers = {"X-Tick-Secret": secret} if secret is not None else {}
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def test_status_auth_and_persistence_across_server_restarts(self):
+        with tempfile.TemporaryDirectory() as d:
+            secret_path = os.path.join(d, "tick-secret")
+            pathlib.Path(secret_path).write_text("top-secret-token\n")
+            workdir = os.path.join(d, "work")
+            cfg = config.load({
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": workdir,
+                "LANE_TICK_SECRET_PATH": secret_path,
+            })
+            status.finish_tick(workdir, outcome="stopped", issue_number=42, reason_code="invalid_pr_plan")
+
+            # First server instance
+            srv1, t1 = self._serve(cfg)
+            try:
+                port1 = srv1.server_address[1]
+                code, body = self._get(port1, "/status")
+                self.assertEqual(code, 401)
+                self.assertNotIn("last", body)
+
+                code, _ = self._get(port1, "/status", secret="wrong-secret")
+                self.assertEqual(code, 401)
+
+                code, body = self._get(port1, "/status", secret="top-secret-token")
+                self.assertEqual(code, 200)
+                self.assertEqual(body["last"]["outcome"], "stopped")
+                self.assertEqual(body["last"]["issue_number"], 42)
+                self.assertEqual(body["last"]["reason_code"], "invalid_pr_plan")
+
+                # /healthz is unauthenticated and minimal: only ok and busy
+                code, health = self._get(port1, "/healthz")
+                self.assertEqual(code, 200)
+                self.assertEqual(set(health.keys()), {"ok", "busy"})
+                self.assertTrue(health["ok"])
+                self.assertFalse(health["busy"])
+            finally:
+                srv1.shutdown()
+                srv1.server_close()
+                t1.join(timeout=5)
+
+            # Simulated restart: fresh server instance reads persisted status from disk
+            srv2, t2 = self._serve(cfg)
+            try:
+                port2 = srv2.server_address[1]
+                code, body = self._get(port2, "/status", secret="top-secret-token")
+                self.assertEqual(code, 200)
+                self.assertEqual(body["last"]["outcome"], "stopped")
+                self.assertEqual(body["last"]["issue_number"], 42)
+                self.assertEqual(body["last"]["reason_code"], "invalid_pr_plan")
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+                t2.join(timeout=5)
+
+
+class ReasonCodes(unittest.TestCase):
+    def test_every_raise_site_in_lane_modules_maps_to_allowlisted_code(self):
+        root = pathlib.Path(__file__).resolve().parent.parent / "lane"
+        found_codes = set()
+        raise_count = 0
+        for rel, exc_names in (
+            ("tick.py", {"Rejected", "GitCommandError"}),
+            ("github.py", {"GitHubRequestError", "GitHubAPIError"}),
+            ("prbody.py", {"InvalidPlan"}),
+        ):
+            tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                    func = node.exc.func
+                    name = func.id if isinstance(func, ast.Name) else ""
+                    self.assertIn(name, exc_names, f"unexpected raise {name} in {rel}:{node.lineno}")
+                    raise_count += 1
+                    kw = {k.arg: k.value for k in node.exc.keywords}
+                    if "code" in kw:
+                        self.assertIsInstance(kw["code"], ast.Constant)
+                        code = kw["code"].value
+                    elif name == "GitCommandError":
+                        code = "git_error"
+                    elif name == "GitHubAPIError":
+                        code = "github_api_error"
+                    else:
+                        self.fail(f"missing explicit code at {rel}:{node.lineno}")
+                    self.assertIn(code, status.FAILURE_REASONS, f"unlisted code {code} at {rel}:{node.lineno}")
+                    found_codes.add(code)
+        # 20 Rejected + 1 GitCommandError + 3 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 27
+        # (agent_created_git_path and agent_created_symlink are raised in both dirs and files loops -> 25 distinct codes)
+        self.assertEqual(raise_count, 27)
+        self.assertEqual(len(found_codes), 25)
+
+    def test_prbody_errors_classify_as_pr_plan_rejections_not_internal_error(self):
+        with self.assertRaises(ValueError) as ctx1:
+            prbody.render(7, dict(PLAN, acceptance=["one"]))
+        code1, summary1 = status.classify_error(ctx1.exception)
+        self.assertEqual(code1, "invalid_pr_plan")
+        self.assertIn("PR plan", summary1)
+
+        with unittest.mock.patch.object(prbody, "neutral", side_effect=lambda s: str(s)):
+            with self.assertRaises(ValueError) as ctx2:
+                prbody.render(7, dict(PLAN, why="Closes #7"))
+        code2, summary2 = status.classify_error(ctx2.exception)
+        self.assertEqual(code2, "pr_plan_closing_keyword")
+        self.assertIn("closing keyword", summary2)
+
+    def test_github_and_git_and_timeout_errors_map_without_leaking_raw_output(self):
+        secret_stderr = "fatal: SECRET_TOKEN_XYZ /private/path/foo.py"
+        gh = GitHub("https://api.example", "o/r", token="t")
+        with self.assertRaises(ValueError) as bad_path:
+            gh.call("GET", "repos/o/r")
+        self.assertEqual(status.classify_error(bad_path.exception)[0], "invalid_github_path")
+
+        gh_http = GitHub("http://api.example", "o/r", token="t")
+        with self.assertRaises(ValueError) as bad_url:
+            gh_http.call("GET", "/repos/o/r")
+        self.assertEqual(status.classify_error(bad_url.exception)[0], "insecure_github_url")
+
+        http_err = urllib.error.HTTPError("https://api.example/x", 500, "err", {}, io.BytesIO(secret_stderr.encode()))
+        gh_fail = GitHub("https://api.example", "o/r", token="t", opener=unittest.mock.Mock(side_effect=http_err))
+        with self.assertRaises(RuntimeError) as api_err:
+            gh_fail.call("GET", "/repos/o/r")
+        code, summary = status.classify_error(api_err.exception)
+        self.assertEqual(code, "github_api_error")
+        self.assertNotIn("SECRET_TOKEN_XYZ", summary)
+
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError) as git_err:
+                tick.git(["status"], d)
+            code, summary = status.classify_error(git_err.exception)
+            self.assertEqual(code, "git_error")
+            self.assertNotIn(d, summary)
+
+        code, summary = status.classify_error(subprocess.TimeoutExpired(["cmd"], 10))
+        self.assertEqual(code, "timeout")
+        self.assertIn("wall-clock", summary)
+
+        # Fallback for unexpected error never leaks message
+        code, summary = status.classify_error(RuntimeError(secret_stderr))
+        self.assertEqual(code, "internal_error")
+        self.assertNotIn("SECRET_TOKEN_XYZ", summary)
+
+    def test_tick_reports_prbody_rejection_in_chat_comment_and_status_without_raw_details(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load({
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": d,
+                "LANE_SANDBOX": os.path.join(d, "sandbox"),
+            })
+            issue = {"number": 11, "title": "Fix bug", "body": "desc", "html_url": "https://example.com/11"}
+            fake_gh = unittest.mock.Mock()
+            fake_gh.queue.return_value = [issue]
+            fake_gh.untrusted_reason.return_value = None
+            fake_gh.call.return_value = issue
+            fake_gh.visible = {"title": "Fix bug", "body": "desc"}
+
+            err = prbody.InvalidPlan("PR plan rejected: SECRET_AGENT_TEXT", code="invalid_pr_plan")
+            sent = []
+            with unittest.mock.patch.object(tick, "GitHub", return_value=fake_gh), \
+                    unittest.mock.patch.object(tick, "work_one", side_effect=err), \
+                    unittest.mock.patch.object(report, "send", side_effect=lambda *a, **kw: sent.append(a) or True):
+                result = tick.tick(cfg)
+
+            self.assertEqual(result, "stopped")
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][1], "error")
+            self.assertIn("invalid_pr_plan", sent[0][2])
+            self.assertNotIn("SECRET_AGENT_TEXT", sent[0][2])
+            self.assertNotIn("internal error", sent[0][2])
+
+            fake_gh.comment.assert_called_once()
+            comment_body = fake_gh.comment.call_args.args[1]
+            self.assertIn("invalid_pr_plan", comment_body)
+            self.assertNotIn("SECRET_AGENT_TEXT", comment_body)
+            self.assertNotIn("internal error", comment_body)
+
+            persisted = status.load(d)
+            self.assertFalse(persisted["busy"])
+            self.assertEqual(persisted["last"]["outcome"], "stopped")
+            self.assertEqual(persisted["last"]["issue_number"], 11)
+            self.assertEqual(persisted["last"]["reason_code"], "invalid_pr_plan")
+
+
+class TrustGateSkips(unittest.TestCase):
+    def test_all_seven_trust_gate_reasons_map_to_distinct_allowlisted_codes(self):
+        samples = [
+            "issue not readable",
+            "no label event",
+            "label applied by an unknown actor",
+            "labelled by outsider, who has no write access",
+            "body hides text (comments, collapsed blocks or invisible characters)",
+            "edited after it was labelled",
+            "retitled after it was labelled",
+        ]
+        codes = set()
+        for raw in samples:
+            code, summary = status.classify_skip(raw)
+            self.assertIn(code, status.SKIP_REASONS)
+            self.assertNotEqual(code, "untrusted_issue")
+            self.assertNotIn("outsider", summary)
+            codes.add(code)
+        self.assertEqual(len(codes), 7)
+
+    def test_skip_alerts_deduplicate_across_ticks_and_reemit_when_reason_changes(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load({
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": d,
+            })
+            issue = {"number": 9, "title": "Untrusted", "html_url": "https://example.com/9"}
+            fake_gh = unittest.mock.Mock()
+            fake_gh.queue.return_value = [issue]
+            fake_gh.untrusted_reason.side_effect = [
+                "edited after it was labelled",
+                "edited after it was labelled",
+                "retitled after it was labelled",
+            ]
+            sent = []
+            with unittest.mock.patch.object(tick, "GitHub", return_value=fake_gh), \
+                    unittest.mock.patch.object(report, "send", side_effect=lambda *a, **kw: sent.append(a) or True):
+                self.assertEqual(tick.tick(cfg), "idle")
+                self.assertEqual(tick.tick(cfg), "idle")
+                self.assertEqual(tick.tick(cfg), "idle")
+
+            # Tick 1 emits edited_after_label; tick 2 deduplicates; tick 3 emits retitled_after_label
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[0][1], "skip")
+            self.assertIn("edited_after_label", sent[0][2])
+            self.assertEqual(sent[1][1], "skip")
+            self.assertIn("retitled_after_label", sent[1][2])
+
+            persisted = status.load(d)
+            self.assertEqual(persisted["reported_skips"]["9"]["reason_code"], "retitled_after_label")
+            self.assertEqual(persisted["last"]["outcome"], "idle")
+            self.assertEqual(persisted["last"]["reason_code"], "retitled_after_label")
+
+    def test_empty_queue_does_not_emit_idle_chat_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load({
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": d,
+            })
+            fake_gh = unittest.mock.Mock()
+            fake_gh.queue.return_value = []
+            sent = []
+            with unittest.mock.patch.object(tick, "GitHub", return_value=fake_gh), \
+                    unittest.mock.patch.object(report, "send", side_effect=lambda *a, **kw: sent.append(a) or True):
+                self.assertEqual(tick.tick(cfg), "idle")
+            self.assertEqual(sent, [])
+            persisted = status.load(d)
+            self.assertEqual(persisted["last"]["outcome"], "idle")
+            self.assertIsNone(persisted["last"]["reason_code"])
+
+
+class PeriodicHeartbeat(unittest.TestCase):
+    def test_emits_periodic_heartbeats_refreshes_timestamp_and_stops_cleanly(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load({
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": d,
+                "LANE_HEARTBEAT_SECONDS": "0.02",
+            })
+            status.start_tick(d, stage="agent")
+            status.update_active(d, issue_number=5, stage="agent")
+            sent = []
+            touches = []
+            orig_touch = status.touch_heartbeat
+
+            def spy_touch(workdir):
+                touches.append(time.monotonic())
+                return orig_touch(workdir)
+
+            with unittest.mock.patch.object(report, "send", side_effect=lambda *a, **kw: sent.append(a) or True), \
+                    unittest.mock.patch.object(status, "touch_heartbeat", side_effect=spy_touch):
+                with tick.heartbeat(cfg, 5) as thread:
+                    self.assertIsNotNone(thread)
+                    self.assertTrue(thread.daemon)
+                    time.sleep(0.08)
+                self.assertFalse(thread.is_alive())
+
+            self.assertGreaterEqual(len(sent), 2)
+            self.assertTrue(all(call[1] == "heartbeat" for call in sent))
+            self.assertGreaterEqual(len(touches), 2)
+
+            # Also stops cleanly if the body raises an exception
+            with unittest.mock.patch.object(report, "send", return_value=True):
+                captured = {}
+                with self.assertRaises(RuntimeError):
+                    with tick.heartbeat(cfg, 5, interval=0.02) as thread:
+                        captured["t"] = thread
+                        time.sleep(0.03)
+                        raise RuntimeError("boom")
+                self.assertFalse(captured["t"].is_alive())
 
 
 if __name__ == "__main__":
