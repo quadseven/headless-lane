@@ -29,6 +29,11 @@ from . import config as config_mod
 from . import prbody, report
 from . import status as status_mod
 from .github import GitHub
+from .gitops import (
+    GitCommandError,  # noqa: F401 - re-exported for backwards compatibility
+    changed_files,
+    git,
+)
 from .sanitize import visible
 from .sprite import SOCK, hold
 
@@ -39,14 +44,6 @@ class Rejected(Exception):
     """The work does not meet the bar; the PR is not opened."""
 
     def __init__(self, message: str, code: str = "rejected"):
-        super().__init__(message)
-        self.code = code
-
-
-class GitCommandError(RuntimeError):
-    """A git command on the lane's clone exited non-zero."""
-
-    def __init__(self, message: str, code: str = "git_error"):
         super().__init__(message)
         self.code = code
 
@@ -128,46 +125,6 @@ def reap_agent(cfg):
             return
         time.sleep(0.1)
     raise Rejected("agent processes would not die", code="agent_processes_stuck")
-
-
-# -- git, only ever on the lane's own root-owned clone --------------------------
-
-def git(args, cwd, token="", check=True, ident=None):
-    """git with hooks and fsmonitor off; the token rides in env, never argv."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    pairs = [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")]
-    if token:
-        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-        pairs.append(("http.https://github.com/.extraHeader", f"Authorization: Basic {basic}"))
-    if ident:
-        pairs += [("user.name", ident[0]), ("user.email", ident[1])]
-    env["GIT_CONFIG_COUNT"] = str(len(pairs))
-    for i, (k, v) in enumerate(pairs):
-        env[f"GIT_CONFIG_KEY_{i}"] = k
-        env[f"GIT_CONFIG_VALUE_{i}"] = v
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=env)
-    if check and out.returncode != 0:
-        raise GitCommandError(f"git {args[0]} failed: {out.stderr.strip()[:300]}")
-    return out.stdout
-
-
-def changed_files(cwd):
-    """Paths git sees as changed, parsed from NUL-separated porcelain output."""
-    out = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd)
-    records = out.split("\0")
-    files, i = [], 0
-    while i < len(records):
-        rec = records[i]
-        i += 1
-        if len(rec) < 4:
-            continue
-        files.append(rec[3:])
-        if rec[0] in "RC" or rec[1] in "RC":  # rename/copy: the source follows
-            if i < len(records) and records[i]:
-                files.append(records[i])
-            i += 1
-    return files
 
 
 # -- the agent's sandbox copy -----------------------------------------------------
