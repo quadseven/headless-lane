@@ -465,19 +465,20 @@ class TickBackwardsCompatibilityTests(unittest.TestCase):
 
     def test_tick_reexports_sandbox_symbols(self):
         for name in (
-            "as_agent",
             "reap_agent",
             "tree_copy",
             "_DIFF_CHUNK_SIZE",
             "_files_equal",
             "_read_nofollow",
-            "snapshot",
             "_inside",
             "apply_changes",
             "sync_back",
         ):
             with self.subTest(symbol=name):
                 self.assertIs(getattr(tick, name), getattr(sandbox, name))
+        for name in ("as_agent", "diff_trees", "snapshot", "prove_red_green"):
+            with self.subTest(wrapper=name):
+                self.assertTrue(callable(getattr(tick, name)))
 
     def test_tick_diff_trees_honors_files_equal_patch(self):
         with tempfile.TemporaryDirectory() as d:

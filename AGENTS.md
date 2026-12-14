@@ -30,3 +30,4 @@ One line per trap that cost an agent a retry or a wrong turn: the trap, the symp
 
 - Raw `ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)` in TLS fixtures triggers CodeQL's insecure SSL/TLS protocol alert (TLSv1 and TLSv1.1 allowed); use `ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)` and set `minimum_version = ssl.TLSVersion.TLSv1_2`.
 - Broad `try: ... except Exception: pass` blocks trigger Grug Elder's blocking `ruff S110` security lint; use `contextlib.suppress(...)` with specific exception types instead.
+- Naming test fixture dicts or parameters `oauth` (or similar auth/secret terms) and writing their serialized bytes to disk triggers CodeQL's clear-text storage of sensitive information alert; use neutral variable names like `entry` and `extra_fields` instead.

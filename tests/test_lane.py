@@ -975,6 +975,31 @@ class Trust(unittest.TestCase):
         reason = self.gh(self.issue(), permission="read").untrusted_reason(1, "lane:sprite")
         self.assertIn("no write access", reason)
 
+    def test_refuses_issue_without_matching_label_event(self):
+        """untrusted_reason returns 'no label event' when timeline lacks the label."""
+        for nodes in (
+            [],
+            [{"createdAt": "2026-11-29T10:00:00Z", "label": {"name": "other"},
+              "actor": {"login": "maintainer"}}],
+        ):
+            with self.subTest(nodes=nodes):
+                issue = {"lastEditedAt": None, "timelineItems": {"nodes": nodes}}
+                self.assertEqual(
+                    self.gh(issue).untrusted_reason(1, "lane:sprite"),
+                    "no label event",
+                )
+
+    def test_refuses_label_event_with_unknown_actor(self):
+        """_labeller_reason returns 'label applied by an unknown actor' when login is empty."""
+        for actor in (None, {}, {"login": ""}):
+            with self.subTest(actor=actor):
+                issue = self.issue()
+                issue["timelineItems"]["nodes"][0]["actor"] = actor
+                self.assertEqual(
+                    self.gh(issue).untrusted_reason(1, "lane:sprite"),
+                    "label applied by an unknown actor",
+                )
+
     def test_caches_collaborator_permission_per_instance(self):
         perm_calls = []
 
@@ -1418,43 +1443,122 @@ class StatusEndpoint(unittest.TestCase):
                 t2.join(timeout=5)
 
 
+_ALLOWED_RAISE_DEFAULTS = {
+    "Rejected": None,
+    "GitCommandError": "git_error",
+    "GitHubRequestError": None,
+    "GitHubAPIError": "github_api_error",
+    "InvalidPlan": None,
+}
+
+
+def _check_lane_raise_sites(module_name: str, source: str):
+    """Audit every raise statement in a lane module against status.FAILURE_REASONS."""
+    tree = ast.parse(source, filename=module_name)
+    found_codes = set()
+    raise_count = 0
+    violations = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Raise):
+            continue
+        if node.exc is None:
+            # Bare `raise` re-raises an active exception.
+            continue
+        if not isinstance(node.exc, ast.Call):
+            violations.append(f"non-call raise at {module_name}:{node.lineno}")
+            continue
+        func = node.exc.func
+        if isinstance(func, ast.Name):
+            name = func.id
+        elif isinstance(func, ast.Attribute):
+            name = func.attr
+        else:
+            name = ""
+        if module_name == "config.py" and name == "SystemExit":
+            continue
+        if name not in _ALLOWED_RAISE_DEFAULTS:
+            violations.append(f"unmapped raise {name or '<unknown>'} at {module_name}:{node.lineno}")
+            continue
+        raise_count += 1
+        kw = {k.arg: k.value for k in node.exc.keywords if k.arg is not None}
+        if "code" in kw:
+            code_node = kw["code"]
+            if not (isinstance(code_node, ast.Constant) and isinstance(code_node.value, str)):
+                violations.append(f"non-constant code at {module_name}:{node.lineno}")
+                continue
+            code = code_node.value
+        elif _ALLOWED_RAISE_DEFAULTS[name] is not None:
+            code = _ALLOWED_RAISE_DEFAULTS[name]
+        else:
+            violations.append(f"missing explicit code at {module_name}:{node.lineno}")
+            continue
+        if code not in status.FAILURE_REASONS:
+            violations.append(f"unlisted code {code} at {module_name}:{node.lineno}")
+            continue
+        found_codes.add(code)
+    return found_codes, raise_count, violations
+
+
 class ReasonCodes(unittest.TestCase):
     def test_every_raise_site_in_lane_modules_maps_to_allowlisted_code(self):
         root = pathlib.Path(__file__).resolve().parent.parent / "lane"
+        modules = sorted(p for p in root.glob("*.py") if p.name != "__init__.py")
+        discovered_names = {p.name for p in modules}
+        self.assertTrue(modules)
+        self.assertNotIn("__init__.py", discovered_names)
+        self.assertTrue(
+            {"checks.py", "config.py", "github.py", "gitops.py", "prbody.py", "status.py", "tick.py"}.issubset(
+                discovered_names
+            )
+        )
+
         found_codes = set()
         raise_count = 0
-        for rel, exc_names in (
-            ("checks.py", {"Rejected"}),
-            ("sandbox.py", {"Rejected"}),
-            ("tick.py", {"Rejected"}),
-            ("gitops.py", {"GitCommandError"}),
-            ("github.py", {"GitHubRequestError", "GitHubAPIError"}),
-            ("prbody.py", {"InvalidPlan"}),
-        ):
-            tree = ast.parse((root / rel).read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-                    func = node.exc.func
-                    name = func.id if isinstance(func, ast.Name) else ""
-                    self.assertIn(name, exc_names, f"unexpected raise {name} in {rel}:{node.lineno}")
-                    raise_count += 1
-                    kw = {k.arg: k.value for k in node.exc.keywords}
-                    if "code" in kw:
-                        self.assertIsInstance(kw["code"], ast.Constant)
-                        code = kw["code"].value
-                    elif name == "GitCommandError":
-                        code = "git_error"
-                    elif name == "GitHubAPIError":
-                        code = "github_api_error"
-                    else:
-                        self.fail(f"missing explicit code at {rel}:{node.lineno}")
-                    self.assertIn(code, status.FAILURE_REASONS, f"unlisted code {code} at {rel}:{node.lineno}")
-                    found_codes.add(code)
-        # 30 Rejected + 1 GitCommandError + 3 GitHubRequestError + 2 GitHubAPIError + 2 InvalidPlan = 38
-        # (agent_created_git_path, agent_created_symlink, missing_tests, red_check_invalid, green_check_invalid,
-        # and github_api_error are raised at multiple sites -> 27 distinct codes)
-        self.assertEqual(raise_count, 38)
-        self.assertEqual(len(found_codes), 27)
+        violations = []
+        for path in modules:
+            mod_codes, mod_count, mod_violations = _check_lane_raise_sites(
+                path.name, path.read_text(encoding="utf-8")
+            )
+            found_codes.update(mod_codes)
+            raise_count += mod_count
+            violations.extend(mod_violations)
+
+        self.assertEqual(violations, [])
+        self.assertGreater(raise_count, 0)
+        self.assertTrue(found_codes)
+        self.assertTrue(found_codes.issubset(status.FAILURE_REASONS))
+
+    def test_raise_site_checker_rejects_unmapped_raises_and_unknown_codes(self):
+        codes, count, violations = _check_lane_raise_sites(
+            "config.py",
+            'raise SystemExit("missing setting")\n',
+        )
+        self.assertEqual((codes, count, violations), (set(), 0, []))
+
+        codes, count, violations = _check_lane_raise_sites(
+            "status.py",
+            "try:\n    pass\nexcept OSError:\n    raise\n",
+        )
+        self.assertEqual((codes, count, violations), (set(), 0, []))
+
+        codes, count, violations = _check_lane_raise_sites(
+            "tick.py",
+            'raise Rejected("no tests", code="missing_tests")\n',
+        )
+        self.assertEqual((codes, count, violations), ({"missing_tests"}, 1, []))
+
+        bad_cases = (
+            ("unmapped_exception", "example.py", 'raise RuntimeError("boom")\n'),
+            ("system_exit_outside_config", "example.py", 'raise SystemExit("bye")\n'),
+            ("unknown_reason_code", "tick.py", 'raise Rejected("bad", code="not_a_real_code")\n'),
+            ("missing_explicit_code", "tick.py", 'raise Rejected("bad")\n'),
+            ("dynamic_code", "tick.py", 'raise Rejected("bad", code=dynamic_code)\n'),
+            ("non_call_raise", "tick.py", "raise err\n"),
+        )
+        for case_name, mod_name, snippet in bad_cases:
+            with self.subTest(case=case_name):
+                _, _, case_violations = _check_lane_raise_sites(mod_name, snippet)
+                self.assertTrue(case_violations, f"expected violation for {case_name}")
 
     def test_prbody_errors_classify_as_pr_plan_rejections_not_internal_error(self):
         with self.assertRaises(ValueError) as ctx1:

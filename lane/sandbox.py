@@ -35,12 +35,13 @@ _REAP_CMD_TIMEOUT = 10
 _SNAP_DIR_MODE = 0o700
 
 
-def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
+def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False, *, reaper=None):
     """Run a shell command as the unprivileged agent user, scrubbed environment.
 
     Used for the coding agent AND for the checks, since the checks execute
     code the agent wrote. The agent user cannot read the lane's state dir.
     """
+    reap = reap_agent if reaper is None else reaper
     inner = f"cd {shlex.quote(cwd)} && {shell_cmd}"
     if cfg.agent_user:
         home = os.path.expanduser("~" + cfg.agent_user)
@@ -104,7 +105,7 @@ def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
             timeout=timeout,
         )
     finally:
-        reap_agent(cfg)
+        reap(cfg)
 
 
 def reap_agent(cfg):
@@ -215,13 +216,14 @@ def _check_agent_file(root, rel_root, name, work, eq_fn):
     return rel, False
 
 
-def diff_trees(agent_dir, work, *, files_equal=None):
+def diff_trees(agent_dir, work, *, files_equal=None, git_fn=None):
     """(changed or new files, deleted files) of the agent's copy against the clone.
 
     Refuses symlinks, special files and anything named .git, so nothing the
     agent leaves behind can steer the lane's own git.
     """
     eq_fn = _files_equal if files_equal is None else files_equal
+    git_run = git if git_fn is None else git_fn
     changed, seen = [], set()
     for root, dirs, files in os.walk(agent_dir):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
@@ -235,7 +237,7 @@ def diff_trees(agent_dir, work, *, files_equal=None):
             seen.add(rel)
             if is_changed:
                 changed.append(rel)
-    tracked = [f for f in git(["ls-files", "-z"], work).split("\0") if f]
+    tracked = [f for f in git_run(["ls-files", "-z"], work).split("\0") if f]
     deleted = [f for f in tracked if f not in seen]
     return sorted(changed), sorted(deleted)
 
@@ -247,7 +249,7 @@ def _read_nofollow(path):
         return fh.read()
 
 
-def snapshot(agent_dir, work, snap):
+def snapshot(agent_dir, work, snap, *, diff_fn=None):
     """Copy the agent's changes into root-owned staging once its processes are gone.
 
     Everything after this reads the snapshot, never the agent's live copy.
@@ -257,7 +259,8 @@ def snapshot(agent_dir, work, snap):
         chown_cmd = ["chown", "-R", "-h", "0:0", agent_dir]
         subprocess.run(chown_cmd, check=True)  # noqa: S603, RUF100
     os.chmod(agent_dir, _SNAP_DIR_MODE)
-    changed, deleted = diff_trees(agent_dir, work)
+    diff = diff_trees if diff_fn is None else diff_fn
+    changed, deleted = diff(agent_dir, work)
     shutil.rmtree(snap, ignore_errors=True)
     os.makedirs(snap, mode=_SNAP_DIR_MODE)
     real_agent = os.path.realpath(agent_dir)

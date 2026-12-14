@@ -45,9 +45,7 @@ from .sandbox import (
     _inside,  # noqa: F401 - re-exported for backwards compatibility
     _read_nofollow,  # noqa: F401 - re-exported for backwards compatibility
     apply_changes,  # noqa: F401 - re-exported for backwards compatibility
-    as_agent,
-    reap_agent,  # noqa: F401 - re-exported for backwards compatibility
-    snapshot,
+    reap_agent,
     sync_back,
     tree_copy,
 )
@@ -58,9 +56,29 @@ from .sprite import (
 )
 
 
+def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
+    """Delegate to lane.sandbox.as_agent, honoring lane.tick.reap_agent patches."""
+    return sandbox.as_agent(
+        cfg,
+        shell_cmd,
+        cwd,
+        timeout,
+        stdin=stdin,
+        offline=offline,
+        reaper=reap_agent,
+    )
+
+
 def diff_trees(agent_dir, work):
-    """Delegate to lane.sandbox.diff_trees, honoring lane.tick._files_equal patches."""
-    return sandbox.diff_trees(agent_dir, work, files_equal=_files_equal)
+    """Delegate to lane.sandbox.diff_trees, honoring lane.tick patches."""
+    return sandbox.diff_trees(
+        agent_dir, work, files_equal=_files_equal, git_fn=git
+    )
+
+
+def snapshot(agent_dir, work, snap):
+    """Delegate to lane.sandbox.snapshot, honoring lane.tick.diff_trees/git patches."""
+    return sandbox.snapshot(agent_dir, work, snap, diff_fn=diff_trees)
 
 
 def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout):
