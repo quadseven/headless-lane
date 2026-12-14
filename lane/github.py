@@ -5,12 +5,131 @@ one-hour installation token, scoped by GitHub to the installed repository.
 """
 
 import base64
+import gzip
+import http.client
 import json
 import re
+import ssl
 import subprocess
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+_TIMEOUT = 30
+_IDLE_TTL = 45.0
+_SAFE_RETRY_METHODS = frozenset({"GET", "HEAD"})
+_SSL_CONTEXT = ssl.create_default_context()
+_POOL = threading.local()
+
+
+def _pool_map() -> dict:
+    conns = getattr(_POOL, "conns", None)
+    if conns is None:
+        conns = {}
+        _POOL.conns = conns
+    return conns
+
+
+def _close_conn(conn) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _evict_conn(key: tuple[str, int], conn=None) -> None:
+    pooled = _pool_map().pop(key, None)
+    if pooled is not None:
+        _close_conn(pooled[0])
+    if conn is not None and (pooled is None or pooled[0] is not conn):
+        _close_conn(conn)
+
+
+def _close_thread_pool() -> None:
+    conns = getattr(_POOL, "conns", None)
+    if not conns:
+        return
+    for conn, _ in list(conns.values()):
+        _close_conn(conn)
+    conns.clear()
+
+
+def _uses_https_proxy(parsed) -> bool:
+    proxies = urllib.request.getproxies()
+    if not (proxies.get("https") or proxies.get("all")):
+        return False
+    host = parsed.hostname or ""
+    if parsed.port is not None and urllib.request.proxy_bypass(f"{host}:{parsed.port}"):
+        return False
+    return not urllib.request.proxy_bypass(host)
+
+
+def _make_https_connection(host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
+    return http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+
+
+def _acquire_conn(host: str, port: int, timeout: float):
+    key = (host.lower(), port)
+    entry = _pool_map().get(key)
+    if entry is not None:
+        conn, last_used = entry
+        if conn.sock is not None and (time.monotonic() - last_used) <= _IDLE_TTL:
+            return conn, True
+        _evict_conn(key, conn)
+    return _make_https_connection(host, port, timeout), False
+
+
+def _response_closes(resp) -> bool:
+    if getattr(resp, "will_close", False):
+        return True
+    conn_hdr = resp.getheader("Connection") or ""
+    return "close" in {tok.strip().lower() for tok in conn_hdr.split(",")}
+
+
+def _is_gzip_encoded(content_encoding) -> bool:
+    if not content_encoding:
+        return False
+    return "gzip" in {tok.strip().lower() for tok in content_encoding.split(",")}
+
+
+def _pooled_https_request(
+    method: str,
+    parsed,
+    headers: dict[str, str],
+    data: bytes | None,
+    timeout: float = _TIMEOUT,
+) -> tuple[int, bytes]:
+    host = parsed.hostname
+    port = parsed.port or 443
+    key = (host.lower(), port)
+    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    req_headers = dict(headers)
+    req_headers["Connection"] = "keep-alive"
+    req_headers["Accept-Encoding"] = "gzip"
+    can_retry_stale = method.upper() in _SAFE_RETRY_METHODS
+
+    for _attempt in range(2):
+        conn, reused = _acquire_conn(host, port, timeout)
+        try:
+            conn.request(method, target, body=data, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except (OSError, http.client.HTTPException):
+            _evict_conn(key, conn)
+            if reused and can_retry_stale:
+                continue
+            raise
+        if _response_closes(resp):
+            _evict_conn(key, conn)
+        else:
+            _pool_map()[key] = (conn, time.monotonic())
+        if raw and _is_gzip_encoded(resp.getheader("Content-Encoding")):
+            raw = gzip.decompress(raw)
+        return resp.status, raw
+    # Unreachable: loop either returns or raises on attempt 1 (reused=False).
+    return 0, b""
 
 
 def _b64url(data: bytes) -> str:
@@ -51,6 +170,7 @@ class GitHub:
         self.api = api.rstrip("/")
         self.repo = repo
         self.token = token
+        self._opener = opener
         self._open = opener or urllib.request.urlopen
         self._permissions = {}
         self._trust_views = {}
@@ -62,25 +182,40 @@ class GitHub:
                 code="invalid_github_path",
             )
         url = self.api + path
-        if not url.startswith("https://"):
+        parsed = urllib.parse.urlsplit(url)
+        if not url.startswith("https://") or parsed.scheme != "https" or not parsed.hostname:
             raise GitHubRequestError(
                 "GitHub calls go over https only",
                 code="insecure_github_url",
             )
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(url, data=data, method=method)  # noqa: S310 - https enforced above
-        req.add_header("Accept", "application/vnd.github+json")
-        req.add_header("X-GitHub-Api-Version", "2022-11-28")
-        req.add_header("User-Agent", "headless-lane")
-        req.add_header("Authorization", auth or ("Bearer " + self.token))
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "headless-lane",
+            "Authorization": auth or ("Bearer " + self.token),
+        }
         if data is not None:
-            req.add_header("Content-Type", "application/json")
-        try:
-            with self._open(req, timeout=30) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as err:
-            detail = err.read().decode(errors="replace")[:300]
-            raise GitHubAPIError(f"GitHub {method} {path} -> {err.code}: {detail}") from None
+            headers["Content-Type"] = "application/json"
+
+        status_code = 200
+        if self._opener is not None or _uses_https_proxy(parsed):
+            open_fn = self._opener if self._opener is not None else urllib.request.urlopen
+            req = urllib.request.Request(url, data=data, method=method)  # noqa: S310 - https enforced above
+            for key, value in headers.items():
+                req.add_header(key, value)
+            try:
+                with open_fn(req, timeout=_TIMEOUT) as resp:
+                    raw = resp.read()
+            except urllib.error.HTTPError as err:
+                status_code = err.code
+                raw = err.read()
+        else:
+            status_code, raw = _pooled_https_request(method, parsed, headers, data, timeout=_TIMEOUT)
+
+        if status_code >= 400:
+            detail = raw.decode(errors="replace")[:300]
+            raise GitHubAPIError(f"GitHub {method} {path} -> {status_code}: {detail}") from None
         return json.loads(raw) if raw else None
 
     def mint(self, app_id: str, installation_id: str, key_path: str) -> str:
