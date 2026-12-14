@@ -377,9 +377,11 @@ class RedThenGreen(unittest.TestCase):
             pathlib.Path(agent, "tests/test_m.py").write_text("# no tests here\n")
             pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
             changed, deleted = tick.snapshot(agent, root, root + ".snap")
-            with self.assertRaises(tick.Rejected):
+            with self.assertRaises(tick.Rejected) as ctx:
                 tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
                                      ["tests/test_m.py"], 60)
+            self.assertEqual(ctx.exception.code, "red_check_invalid")
+            self.assertIn("ran 0 unittest cases", str(ctx.exception))
 
     def test_rejects_raw_exit_without_unittest_summary(self):
         with tempfile.TemporaryDirectory() as d:
@@ -389,9 +391,52 @@ class RedThenGreen(unittest.TestCase):
                 "os._exit(0 if double(2) == 4 else 1)\n")
             pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
             changed, deleted = tick.snapshot(agent, root, root + ".snap")
-            with self.assertRaises(tick.Rejected):
+            with self.assertRaises(tick.Rejected) as ctx:
                 tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
                                      ["tests/test_m.py"], 60)
+            self.assertEqual(ctx.exception.code, "red_check_invalid")
+            self.assertIn("parseable unittest summary", str(ctx.exception))
+
+    def test_parse_unittest_result_handles_spacing_and_malformed_footers(self):
+        bar = "-" * 70
+        spaced = f"{bar}\nRan 5 tests in 0.012s\n\nFAILED (failures=1, errors=2, skipped=1)\n"
+        self.assertEqual(
+            tick.parse_unittest_result(spaced),
+            {
+                "ran": 5,
+                "status": "FAILED",
+                "failures": 1,
+                "errors": 2,
+                "skipped": 1,
+                "expected_failures": 0,
+                "unexpected_successes": 0,
+            },
+        )
+        compact = (
+            f"{bar}\nRan 4 tests in 0.005s\n\n"
+            "OK (skipped=1,expected failures=2,unexpected successes=1)\n"
+        )
+        self.assertEqual(
+            tick.parse_unittest_result(compact),
+            {
+                "ran": 4,
+                "status": "OK",
+                "failures": 0,
+                "errors": 0,
+                "skipped": 1,
+                "expected_failures": 2,
+                "unexpected_successes": 1,
+            },
+        )
+        for bad in (
+            "",
+            "no summary footer here\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (unknown=1)\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (failures=two)\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (failures=1, )\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(tick.parse_unittest_result(bad))
 
     def test_rejects_skipped_and_expected_failure_tests_in_green(self):
         for body in (
@@ -775,10 +820,10 @@ class ReasonCodes(unittest.TestCase):
                         self.fail(f"missing explicit code at {rel}:{node.lineno}")
                     self.assertIn(code, status.FAILURE_REASONS, f"unlisted code {code} at {rel}:{node.lineno}")
                     found_codes.add(code)
-        # 27 Rejected + 1 GitCommandError + 2 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 33
+        # 30 Rejected + 1 GitCommandError + 2 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 36
         # (agent_created_git_path, agent_created_symlink, missing_tests, red_check_invalid, and green_check_invalid
         # are raised at multiple sites -> 26 distinct codes)
-        self.assertEqual(raise_count, 33)
+        self.assertEqual(raise_count, 36)
         self.assertEqual(len(found_codes), 26)
 
     def test_prbody_errors_classify_as_pr_plan_rejections_not_internal_error(self):
