@@ -212,37 +212,60 @@ class TickOrchestrationTests(unittest.TestCase):
             self.assertEqual(persisted["last"]["issue_number"], 6)
             self.assertEqual(persisted["last"]["reason_code"], "edited_after_label")
 
-    def test_toctou_trust_recheck_failure_returns_idle_without_working(self):
+    def test_single_pass_trust_check_skips_untrusted_and_works_trusted_issue(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
-            issue = {"number": 12, "title": "Race", "html_url": "https://example.com/12"}
+            untrusted = {
+                "number": 12,
+                "title": "Edited",
+                "html_url": "https://example.com/12",
+            }
+            trusted = {
+                "number": 13,
+                "title": "Raw title",
+                "body": "Raw body",
+                "html_url": "https://example.com/13",
+            }
             gh = unittest.mock.Mock()
-            gh.queue.return_value = [issue]
-            # First check passes; re-check after GET fails.
-            gh.untrusted_reason.side_effect = [None, "edited after it was labelled"]
-            gh.call.return_value = issue
+            gh.queue.return_value = [untrusted, trusted]
+            gh.untrusted_reason.side_effect = ["edited after it was labelled", None]
+            gh.visible = {"title": "Verified title", "body": "Verified body"}
             sent = []
             stderr = io.StringIO()
 
             with (
                 unittest.mock.patch.object(tick, "GitHub", return_value=gh),
-                unittest.mock.patch.object(tick, "work_one") as work_one,
+                unittest.mock.patch.object(
+                    tick, "work_one", return_value={"number": 102}
+                ) as work_one,
                 unittest.mock.patch.object(
                     report, "send", side_effect=lambda *a, **kw: sent.append(a) or True
                 ),
                 unittest.mock.patch.object(tick.sys, "stderr", stderr),
             ):
-                self.assertEqual(tick.tick(cfg), "idle")
+                self.assertEqual(tick.tick(cfg), "pr")
 
-            work_one.assert_not_called()
-            gh.call.assert_called_once_with("GET", "/repos/owner/repo/issues/12")
+            gh.prefetch_trust_views.assert_called_once_with([12, 13])
+            self.assertEqual(
+                gh.untrusted_reason.call_args_list,
+                [
+                    unittest.mock.call(12, cfg.label),
+                    unittest.mock.call(13, cfg.label),
+                ],
+            )
+            gh.call.assert_not_called()
+            work_one.assert_called_once()
+            passed_issue = work_one.call_args.args[2]
+            self.assertEqual(passed_issue["number"], 13)
+            self.assertEqual(passed_issue["title"], "Verified title")
+            self.assertEqual(passed_issue["body"], "Verified body")
             self.assertEqual(len(sent), 1)
             self.assertEqual(sent[0][1], "skip")
             self.assertIn("edited_after_label", sent[0][2])
             persisted = status.load(cfg.workdir)
-            self.assertEqual(persisted["last"]["outcome"], "idle")
-            self.assertEqual(persisted["last"]["issue_number"], 12)
-            self.assertEqual(persisted["last"]["reason_code"], "edited_after_label")
+            self.assertEqual(persisted["last"]["outcome"], "pr")
+            self.assertEqual(persisted["last"]["issue_number"], 13)
+            self.assertIsNone(persisted["last"]["reason_code"])
 
     def test_tick_succeeds_and_records_pr_outcome(self):
         with tempfile.TemporaryDirectory() as d:
