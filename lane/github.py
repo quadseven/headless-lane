@@ -211,7 +211,13 @@ class GitHub:
             )
         url = self.api + path
         parsed = urllib.parse.urlsplit(url)
-        if not url.startswith("https://") or parsed.scheme != "https" or not parsed.hostname:
+        if (
+            not url.startswith("https://")
+            or parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             raise GitHubRequestError(
                 "GitHub calls go over https only",
                 code="insecure_github_url",
@@ -235,6 +241,8 @@ class GitHub:
         if status_code >= 400:
             detail = raw.decode(errors="replace")[:300]
             raise GitHubAPIError(f"GitHub {method} {path} -> {status_code}: {detail}") from None
+        if 300 <= status_code < 400:
+            return None
         return json.loads(raw) if raw else None
 
     def mint(self, app_id: str, installation_id: str, key_path: str) -> str:

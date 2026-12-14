@@ -18,7 +18,7 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from lane import config, github, prbody, report, server, status, tick
-from lane.github import GitHub, GitHubAPIError, app_jwt, pick_unclaimed
+from lane.github import GitHub, GitHubAPIError, GitHubRequestError, app_jwt, pick_unclaimed
 
 PLAN = {
     "why": "A 13 lb turkey needs 4 days, not 3.",
@@ -59,6 +59,20 @@ class GitHubCalls(unittest.TestCase):
                 self.assertEqual(request.full_url, base + "/repos/o/r?per_page=10")
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
 
+    def test_rejects_embedded_url_userinfo(self):
+        opener = unittest.mock.Mock(side_effect=lambda *args, **kwargs: io.BytesIO())
+        for api in (
+            "https://user@api.example",
+            "https://user:pass@api.example",
+            "https://@api.example",
+        ):
+            with self.subTest(api=api):
+                gh = GitHub(api, "o/r", token="test-token", opener=opener)
+                with self.assertRaises(GitHubRequestError) as ctx:
+                    gh.call("GET", "/repos/o/r")
+                self.assertEqual(ctx.exception.code, "insecure_github_url")
+        opener.assert_not_called()
+
 
 class _FakeResponse:
     def __init__(self, status_code=200, body=b'{"ok": true}', headers=None, will_close=False):
@@ -66,11 +80,13 @@ class _FakeResponse:
         self._body = body
         self._headers = {k.lower(): v for k, v in (headers or {}).items()}
         self.will_close = will_close
+        self.read_called = False
 
     def getheader(self, name, default=None):
         return self._headers.get(name.lower(), default)
 
     def read(self):
+        self.read_called = True
         return self._body
 
 
@@ -233,13 +249,16 @@ class GitHubPooling(unittest.TestCase):
 
     def test_does_not_follow_302_redirects_and_unpacks_gzip(self):
         created = []
+        redirect_responses = []
 
         def factory(host, port, timeout=None, context=None):
             def handler(conn, method, target, body, headers):
                 if target == "/redirect":
-                    return _FakeResponse(
-                        302, b"", headers={"Location": "https://other.example/leak"}
+                    resp = _FakeResponse(
+                        302, b"redirect body", headers={"Location": "https://other.example/leak"}
                     )
+                    redirect_responses.append(resp)
+                    return resp
                 payload = gzip.compress(b'{"compressed": true}')
                 return _FakeResponse(200, payload, headers={"Content-Encoding": "gzip"})
 
@@ -252,6 +271,8 @@ class GitHubPooling(unittest.TestCase):
                 unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory):
             self.assertIsNone(gh.call("GET", "/redirect"))
             self.assertEqual(gh.call("GET", "/gzipped"), {"compressed": True})
+        self.assertEqual(len(redirect_responses), 1)
+        self.assertTrue(redirect_responses[0].read_called)
         self.assertEqual(len(created), 1)
         self.assertEqual([r[1] for r in created[0].requests], ["/redirect", "/gzipped"])
 
@@ -372,10 +393,12 @@ class GitHubPooling(unittest.TestCase):
 
                 def do_GET(self):
                     if self.path == "/redir":
+                        body = b"redirect body"
                         self.send_response(302)
                         self.send_header("Location", "https://127.0.0.1:1/never")
-                        self.send_header("Content-Length", "0")
+                        self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
+                        self.wfile.write(body)
                         return
                     payload = gzip.compress(json.dumps({"path": self.path}).encode())
                     self.send_response(200)
@@ -410,6 +433,7 @@ class GitHubPooling(unittest.TestCase):
                     for idx in range(20):
                         self.assertEqual(gh.call("GET", f"/ping/{idx}"), {"path": f"/ping/{idx}"})
                     self.assertIsNone(gh.call("GET", "/redir"))
+                    self.assertEqual(gh.call("GET", "/ping/after-redir"), {"path": "/ping/after-redir"})
                 self.assertEqual(accepted_sockets, 1)
             finally:
                 github._close_thread_pool()
