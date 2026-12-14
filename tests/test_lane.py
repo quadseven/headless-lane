@@ -1425,6 +1425,7 @@ class ReasonCodes(unittest.TestCase):
         raise_count = 0
         for rel, exc_names in (
             ("checks.py", {"Rejected"}),
+            ("sandbox.py", {"Rejected"}),
             ("tick.py", {"Rejected"}),
             ("gitops.py", {"GitCommandError"}),
             ("github.py", {"GitHubRequestError", "GitHubAPIError"}),
