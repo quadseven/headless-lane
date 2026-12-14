@@ -119,6 +119,7 @@ class AsAgentTests(unittest.TestCase):
             ]
             mock_run.assert_called_once_with(
                 expected_cmd,
+                check=False,
                 input="prompt",
                 capture_output=True,
                 text=True,
@@ -253,10 +254,16 @@ class ReapAgentTests(unittest.TestCase):
                 mock_run.call_args_list,
                 [
                     unittest.mock.call(
-                        ["pkill", "-KILL", "-u", "lane-agent"], capture_output=True
+                        ["pkill", "-KILL", "-u", "lane-agent"],
+                        check=False,
+                        capture_output=True,
+                        timeout=10,
                     ),
                     unittest.mock.call(
-                        ["pgrep", "-u", "lane-agent"], capture_output=True
+                        ["pgrep", "-u", "lane-agent"],
+                        check=False,
+                        capture_output=True,
+                        timeout=10,
                     ),
                 ],
             )
