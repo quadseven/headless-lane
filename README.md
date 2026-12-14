@@ -96,17 +96,20 @@ Everything is configuration read from the environment by `lane/config.py` and
 | `LANE_AGENT_USER` | no | `""` (same user; `deploy/setup.sh` defaults to `lane-agent`) | Unprivileged Unix user to run the agent and checks as |
 | `LANE_MAX_MINUTES` | no | `15` | Wall-clock cap in minutes for one ticket |
 | `LANE_HEARTBEAT_SECONDS` | no | `120.0` | Interval in seconds between agent heartbeat reports and status updates (`0` disables) |
-| `LANE_TICK_SECRET_PATH` | no | `/var/lib/headless-lane/tick-secret` | Path to the shared secret required by `POST /tick` |
-| `LANE_HEARTBEAT_SECONDS` | no | `120.0` | Interval in seconds between heartbeat reports during an active tick (`0` disables) |
+| `LANE_TICK_SECRET_PATH` | no | `/var/lib/headless-lane/tick-secret` | Path to the shared secret required by `POST /tick` and `GET /status` |
 | `LANE_HOST` | no | `127.0.0.1` | Bind address for `lane/server.py` (the Sprite proxy reaches loopback) |
 | `LANE_PORT` | no | `8080` | Listen port for `lane/server.py` |
 
 ## HTTP endpoints
 
-`lane/server.py` exposes two JSON endpoints:
+`lane/server.py` exposes three JSON endpoints:
 
 - `GET /healthz`: requires no secret and reveals nothing sensitive. Returns `200` with
-  `{"ok": true, "busy": <bool>, "last": <result-or-null>}`.
+  `{"ok": true, "busy": <bool>}`.
+- `GET /status`: requires `X-Tick-Secret` matching the secret stored at
+  `LANE_TICK_SECRET_PATH` (`401` with `{"error": "bad secret"}` if missing or wrong).
+  Returns `200` with the disk-backed JSON status snapshot loaded by `lane/status.py`
+  from `$LANE_WORKDIR/status.json` (with `"busy": true` while a tick is running).
 - `POST /tick`: requires `X-Tick-Secret` matching the secret stored at
   `LANE_TICK_SECRET_PATH` (`401` with `{"error": "bad secret"}` if missing or wrong).
   Starts one tick in the background and answers immediately with `202`

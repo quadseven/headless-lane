@@ -1,5 +1,6 @@
 """Regression tests keeping README.md in sync with the repository."""
 
+import ast
 import json
 import pathlib
 import re
@@ -11,7 +12,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 README = ROOT / "README.md"
 APP_MANIFEST = ROOT / "deploy" / "app-manifest.json"
 CONFIG_SOURCE = ROOT / "lane" / "config.py"
-CONFIG_SOURCES = (CONFIG_SOURCE, ROOT / "lane" / "server.py")
+SERVER_SOURCE = ROOT / "lane" / "server.py"
+CONFIG_SOURCES = (CONFIG_SOURCE, SERVER_SOURCE)
 REQUIRED_CONFIG_ENV = {
     "LANE_REPO": "owner/repo",
     "LANE_APP_ID": "1",
@@ -22,6 +24,7 @@ ENV_VAR_RE = re.compile(r"\bLANE_[A-Z0-9_]+\b")
 FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 REPO_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?$")
+HTTP_ENDPOINT_BULLET_RE = re.compile(r"^- `((?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /\S*)`:(.*)")
 
 
 def extract_repo_paths(markdown: str) -> set[str]:
@@ -53,18 +56,46 @@ def expected_documented_paths() -> set[str]:
     return expected
 
 
-def extract_config_table_defaults(markdown: str) -> dict[str, str]:
-    """Return a mapping of optional LANE_* env vars to their documented defaults in README.md."""
-    in_config = False
-    defaults: dict[str, str] = {}
+def extract_markdown_section(markdown: str, heading: str) -> str:
+    """Return the body lines of a level-2 markdown section matching heading."""
+    in_section = False
+    lines = []
     for line in markdown.splitlines():
         stripped = line.strip()
-        if stripped == "## Configuration":
-            in_config = True
+        if stripped == heading:
+            in_section = True
             continue
-        if in_config and stripped.startswith("## "):
+        if in_section and stripped.startswith("## "):
             break
-        if not in_config or not (stripped.startswith("|") and stripped.endswith("|")):
+        if in_section:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def extract_config_table_vars(markdown: str) -> list[str]:
+    """Return all LANE_* variable names listed in README.md's Configuration table, preserving duplicates."""
+    section = extract_markdown_section(markdown, "## Configuration")
+    vars_found: list[str] = []
+    for line in section.splitlines():
+        stripped = line.strip()
+        if not (stripped.startswith("|") and stripped.endswith("|")):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if not cells:
+            continue
+        var_match = INLINE_CODE_RE.fullmatch(cells[0])
+        if var_match and ENV_VAR_RE.fullmatch(var_match.group(1)):
+            vars_found.append(var_match.group(1))
+    return vars_found
+
+
+def extract_config_table_defaults(markdown: str) -> dict[str, str]:
+    """Return a mapping of optional LANE_* env vars to their documented defaults in README.md."""
+    section = extract_markdown_section(markdown, "## Configuration")
+    defaults: dict[str, str] = {}
+    for line in section.splitlines():
+        stripped = line.strip()
+        if not (stripped.startswith("|") and stripped.endswith("|")):
             continue
         cells = [cell.strip() for cell in stripped.strip("|").split("|")]
         if len(cells) < 3 or cells[1].lower() != "no":
@@ -78,6 +109,66 @@ def extract_config_table_defaults(markdown: str) -> dict[str, str]:
         default_val = default_match.group(1)
         defaults[var_match.group(1)] = "" if default_val == '""' else default_val
     return defaults
+
+
+def _is_self_path(node: ast.AST) -> bool:
+    """Return True if an AST node represents the attribute access self.path."""
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+        and node.attr == "path"
+    )
+
+
+def extract_server_routes(source: str) -> set[str]:
+    """Return HTTP routes (e.g. 'GET /healthz') handled by do_<METHOD> in lane/server.py."""
+    tree = ast.parse(source)
+    routes: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("do_"):
+            continue
+        method = node.name.removeprefix("do_")
+        for subnode in ast.walk(node):
+            if not isinstance(subnode, ast.Compare) or len(subnode.ops) != 1 or len(subnode.comparators) != 1:
+                continue
+            if not isinstance(subnode.ops[0], (ast.Eq, ast.NotEq)):
+                continue
+            left, right = subnode.left, subnode.comparators[0]
+            if _is_self_path(left) and isinstance(right, ast.Constant) and isinstance(right.value, str):
+                path = right.value
+            elif _is_self_path(right) and isinstance(left, ast.Constant) and isinstance(left.value, str):
+                path = left.value
+            else:
+                continue
+            if path.startswith("/"):
+                routes.add(f"{method} {path}")
+    return routes
+
+
+def extract_documented_http_endpoints(markdown: str) -> dict[str, str]:
+    """Return a mapping of documented 'METHOD /path' endpoints to their descriptions in README.md."""
+    section = extract_markdown_section(markdown, "## HTTP endpoints")
+    endpoints: dict[str, str] = {}
+    current_endpoint = None
+    current_lines: list[str] = []
+    for line in section.splitlines():
+        match = HTTP_ENDPOINT_BULLET_RE.match(line)
+        if match:
+            if current_endpoint is not None:
+                endpoints[current_endpoint] = " ".join(current_lines).strip()
+            current_endpoint = match.group(1)
+            current_lines = [match.group(2).strip()]
+        elif current_endpoint is not None:
+            if line.strip() == "":
+                endpoints[current_endpoint] = " ".join(current_lines).strip()
+                current_endpoint = None
+                current_lines = []
+            else:
+                current_lines.append(line.strip())
+    if current_endpoint is not None:
+        endpoints[current_endpoint] = " ".join(current_lines).strip()
+    return endpoints
 
 
 class ReadmeDoc(unittest.TestCase):
@@ -164,6 +255,36 @@ class ReadmeDoc(unittest.TestCase):
                     actual_default,
                     f"README.md default for {var} does not match lane/config.py",
                 )
+
+    def test_config_table_has_no_duplicate_vars(self):
+        """Assert README.md's Configuration table does not list any LANE_* variable more than once."""
+        vars_found = extract_config_table_vars(README.read_text(encoding="utf-8"))
+        self.assertTrue(vars_found, "expected LANE_* rows in README.md Configuration table")
+        duplicates = sorted({var for var in vars_found if vars_found.count(var) > 1})
+        self.assertEqual(
+            duplicates,
+            [],
+            f"duplicate LANE_* rows in README.md Configuration table: {duplicates}",
+        )
+
+    def test_http_endpoints_match_server(self):
+        """Assert every HTTP route in lane/server.py is documented accurately in README.md."""
+        server_routes = extract_server_routes(SERVER_SOURCE.read_text(encoding="utf-8"))
+        self.assertTrue(server_routes, "expected HTTP routes in lane/server.py")
+        documented = extract_documented_http_endpoints(README.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(documented),
+            server_routes,
+            "README.md HTTP endpoints section does not match routes in lane/server.py",
+        )
+        healthz_doc = documented["GET /healthz"]
+        self.assertNotIn(
+            '"last"',
+            healthz_doc,
+            "README.md GET /healthz documentation must not claim removed field 'last'",
+        )
+        self.assertIn('"ok"', healthz_doc)
+        self.assertIn('"busy"', healthz_doc)
 
 
 if __name__ == "__main__":
