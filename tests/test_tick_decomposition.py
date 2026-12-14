@@ -1,0 +1,448 @@
+"""Focused stdlib unittest coverage for decomposed helpers in lane/tick.py."""
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+import tempfile
+import unittest
+import unittest.mock
+
+from lane import config, prbody, status, tick
+
+VALID_PLAN = {
+    "why": "Decompose oversized orchestration functions into focused helpers.",
+    "summary": ["extract phase helpers from tick and work_one"],
+    "acceptance": [
+        "each helper has a single responsibility",
+        "existing monkeypatch targets remain intact",
+        "all existing and new unit tests pass",
+    ],
+    "size": "S",
+    "out_of_scope": "Other modules under lane/.",
+}
+
+
+def _make_cfg(workdir: str, **extra):
+    env = {
+        "LANE_REPO": "o/r",
+        "LANE_APP_ID": "1",
+        "LANE_INSTALLATION_ID": "2",
+        "LANE_WORKDIR": workdir,
+        "LANE_SANDBOX": os.path.join(workdir, "sandbox"),
+        "LANE_LOGIN_TEMPLATE": os.path.join(workdir, "login-template"),
+        "LANE_TICK_SECRET_PATH": os.path.join(workdir, "tick-secret"),
+        "LANE_HEARTBEAT_SECONDS": "0",
+    }
+    env.update(extra)
+    return config.load(env)
+
+
+class WorkOneHelpers(unittest.TestCase):
+    def test_time_left_floors_at_30_seconds(self):
+        with unittest.mock.patch.object(tick.time, "time", return_value=1000.0):
+            self.assertEqual(tick._time_left(1120.7), 120)
+            self.assertEqual(tick._time_left(1010.0), 30)
+            self.assertEqual(tick._time_left(900.0), 30)
+
+    def test_claim_issue_updates_status_claims_and_reports(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            gh = unittest.mock.Mock()
+            issue = {
+                "number": 14,
+                "title": "Fix gravy ratio",
+                "html_url": "https://example.com/o/r/issues/14",
+            }
+            with unittest.mock.patch.object(tick.report, "send") as send:
+                tick._claim_issue(cfg, gh, issue)
+
+            gh.claim.assert_called_once()
+            self.assertEqual(gh.claim.call_args.args[0], 14)
+            self.assertEqual(gh.claim.call_args.args[1], cfg.claimed_label)
+            send.assert_called_once_with(
+                cfg.report_url,
+                "claim",
+                "claimed #14 Fix gravy ratio https://example.com/o/r/issues/14",
+                cfg.repo,
+            )
+            state = status.load(d)
+            self.assertEqual(state["active"]["issue_number"], 14)
+            self.assertEqual(state["active"]["stage"], "claiming")
+
+    def test_prepare_workspace_clones_branches_and_copies_sandbox(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d, LANE_AGENT_USER="lane-agent")
+            gh = unittest.mock.Mock()
+            gh.default_branch.return_value = "main"
+            gh.token = "tok"
+
+            with unittest.mock.patch.object(tick, "git") as mock_git, \
+                    unittest.mock.patch.object(tick, "tree_copy") as mock_copy, \
+                    unittest.mock.patch.object(tick.subprocess, "run") as mock_run:
+                work, agent_dir, base, remote, branch = tick._prepare_workspace(cfg, gh, 21)
+
+            self.assertEqual(work, os.path.join(d, "issue-21"))
+            self.assertEqual(agent_dir, os.path.join(cfg.sandbox, "issue-21"))
+            self.assertEqual(base, "main")
+            self.assertEqual(remote, "https://github.com/o/r.git")
+            self.assertEqual(branch, "lane/issue-21")
+            self.assertEqual(mock_git.call_count, 2)
+            self.assertEqual(
+                mock_git.call_args_list[0].args[0],
+                ["clone", "--quiet", "--depth", "50", "--branch", "main", remote, work],
+            )
+            self.assertEqual(
+                mock_git.call_args_list[1].args[0],
+                ["switch", "-c", "lane/issue-21"],
+            )
+            mock_copy.assert_called_once_with(work, agent_dir)
+            mock_run.assert_called_once_with(
+                ["chown", "-R", "lane-agent", agent_dir], check=True
+            )
+            self.assertEqual(status.load(d)["active"]["stage"], "cloning")
+
+    def test_run_agent_phase_reports_heartbeat_and_uses_remaining_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            issue = {"number": 8, "title": "Title", "body": "Body"}
+            entered = []
+
+            @contextlib.contextmanager
+            def fake_heartbeat(c, num):
+                entered.append((c, num))
+                yield None
+
+            with unittest.mock.patch.object(tick, "heartbeat", side_effect=fake_heartbeat), \
+                    unittest.mock.patch.object(tick, "run_agent", return_value="agent output") as mock_run, \
+                    unittest.mock.patch.object(tick.report, "send") as send, \
+                    unittest.mock.patch.object(tick.time, "time", return_value=100.0):
+                out = tick._run_agent_phase(cfg, "/tmp/agent-dir", issue, deadline=250.0)
+
+            self.assertEqual(out, "agent output")
+            self.assertEqual(entered, [(cfg, 8)])
+            mock_run.assert_called_once_with(cfg, "/tmp/agent-dir", issue, 150)
+            send.assert_called_once_with(
+                cfg.report_url,
+                "heartbeat",
+                "#8: agent is writing the failing test",
+                cfg.repo,
+            )
+            self.assertEqual(status.load(d)["active"]["stage"], "agent")
+
+    def test_verify_and_build_pr_body_happy_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            work = os.path.join(d, "issue-3")
+            agent_dir = os.path.join(cfg.sandbox, "issue-3")
+            snap = work + ".snap"
+            os.makedirs(agent_dir)
+            os.makedirs(os.path.join(snap, "kitchen"))
+            os.makedirs(os.path.join(snap, "tests"))
+            pathlib.Path(snap, "kitchen/a.py").write_bytes(b"x = 1\n")
+            pathlib.Path(snap, "tests/test_a.py").write_bytes(b"pass\n")
+
+            plan_text = "Done.\n" + json.dumps(VALID_PLAN)
+            with unittest.mock.patch.object(
+                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
+            ), unittest.mock.patch.object(tick, "prove_red_green") as mock_prove, \
+                    unittest.mock.patch.object(tick, "sync_back") as mock_sync, \
+                    unittest.mock.patch.object(
+                        tick, "changed_files", return_value=["tests/test_a.py", "kitchen/a.py"]
+                    ), unittest.mock.patch.object(tick.report, "send") as send, \
+                    unittest.mock.patch.object(tick.time, "time", return_value=100.0):
+                body = tick._verify_and_build_pr_body(
+                    cfg, 3, work, agent_dir, plan_text, deadline=600.0
+                )
+
+            self.assertFalse(os.path.exists(agent_dir))
+            mock_prove.assert_called_once_with(
+                cfg, work, snap, ["kitchen/a.py", "tests/test_a.py"], [], ["tests/test_a.py"], 300
+            )
+            mock_sync.assert_called_once_with(snap, work, ["kitchen/a.py", "tests/test_a.py"], [])
+            self.assertEqual([call.args[1] for call in send.call_args_list], ["red", "green"])
+            self.assertIn("Refs #3", body)
+            self.assertEqual(status.load(d)["active"]["stage"], "verifying")
+
+    def test_verify_and_build_pr_body_rejects_drift_missing_plan_and_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            work = os.path.join(d, "issue-4")
+            agent_dir = os.path.join(cfg.sandbox, "issue-4")
+            snap = work + ".snap"
+            os.makedirs(os.path.join(snap, "kitchen"))
+            os.makedirs(os.path.join(snap, "tests"))
+            pathlib.Path(snap, "kitchen/a.py").write_bytes(b"x = 1\n")
+            pathlib.Path(snap, "tests/test_a.py").write_bytes(b"pass\n")
+
+            # 1. Changeset drift
+            with unittest.mock.patch.object(
+                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
+            ), unittest.mock.patch.object(tick, "prove_red_green"), \
+                    unittest.mock.patch.object(tick, "sync_back"), \
+                    unittest.mock.patch.object(tick, "changed_files", return_value=["kitchen/a.py"]), \
+                    unittest.mock.patch.object(tick.report, "send"):
+                with self.assertRaises(tick.Rejected) as ctx:
+                    tick._verify_and_build_pr_body(
+                        cfg, 4, work, agent_dir, json.dumps(VALID_PLAN), deadline=600.0
+                    )
+            self.assertEqual(ctx.exception.code, "changeset_drifted")
+
+            # 2. Missing PR plan
+            with unittest.mock.patch.object(
+                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
+            ), unittest.mock.patch.object(tick, "prove_red_green"), \
+                    unittest.mock.patch.object(tick, "sync_back"), \
+                    unittest.mock.patch.object(
+                        tick, "changed_files", return_value=["kitchen/a.py", "tests/test_a.py"]
+                    ), unittest.mock.patch.object(tick.report, "send"):
+                with self.assertRaises(tick.Rejected) as ctx:
+                    tick._verify_and_build_pr_body(
+                        cfg, 4, work, agent_dir, "no json here", deadline=600.0
+                    )
+            self.assertEqual(ctx.exception.code, "missing_pr_plan")
+
+            # 3. Secret in changed file
+            pathlib.Path(snap, "kitchen/a.py").write_bytes(b"tok = 'sk-ant-1234567890'\n")
+            with unittest.mock.patch.object(
+                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
+            ), unittest.mock.patch.object(tick, "prove_red_green"), \
+                    unittest.mock.patch.object(tick, "sync_back"), \
+                    unittest.mock.patch.object(
+                        tick, "changed_files", return_value=["kitchen/a.py", "tests/test_a.py"]
+                    ), unittest.mock.patch.object(tick.report, "send"):
+                with self.assertRaises(tick.Rejected) as ctx:
+                    tick._verify_and_build_pr_body(
+                        cfg, 4, work, agent_dir, json.dumps(VALID_PLAN), deadline=600.0
+                    )
+            self.assertEqual(ctx.exception.code, "secret_detected")
+
+    def test_publish_pull_request_happy_path_and_closing_keyword_rejection(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            gh = unittest.mock.Mock()
+            gh.token = "fresh-tok"
+            gh.app_slug.return_value = "headless-lane"
+            gh.bot_identity.return_value = ("headless-lane[bot]", "bot@example.com")
+            gh.open_pr.return_value = {
+                "number": 99,
+                "html_url": "https://example.com/o/r/pull/99",
+            }
+            issue = {"number": 5, "title": "Round thaw days up"}
+
+            with unittest.mock.patch.object(tick, "git") as mock_git, \
+                    unittest.mock.patch.object(tick.report, "send") as send:
+                pr = tick._publish_pull_request(
+                    cfg, gh, issue, "/tmp/work", "main", "https://github.com/o/r.git", "lane/issue-5", "BODY"
+                )
+
+            self.assertEqual(pr["number"], 99)
+            gh.mint.assert_called_once_with(cfg.app_id, cfg.installation_id, cfg.key_path)
+            gh.open_pr.assert_called_once_with("lane/issue-5", "main", "Round thaw days up", "BODY")
+            gh.comment.assert_called_once_with(5, "Pull request opened: https://example.com/o/r/pull/99")
+            send.assert_called_once_with(
+                cfg.report_url,
+                "pr",
+                "#5: opened PR #99 <https://example.com/o/r/pull/99>",
+                cfg.repo,
+            )
+            self.assertEqual(mock_git.call_count, 3)
+            self.assertEqual(status.load(d)["active"]["stage"], "opening_pr")
+
+            # Closing keyword in title after neutralization is rejected before commit/push
+            with unittest.mock.patch.object(tick, "git") as mock_git, \
+                    unittest.mock.patch.object(prbody, "neutral", side_effect=lambda s: s):
+                with self.assertRaises(tick.Rejected) as ctx:
+                    tick._publish_pull_request(
+                        cfg,
+                        gh,
+                        {"number": 5, "title": "Fixes #5"},
+                        "/tmp/work",
+                        "main",
+                        "https://github.com/o/r.git",
+                        "lane/issue-5",
+                        "BODY",
+                    )
+            self.assertEqual(ctx.exception.code, "title_closing_keyword")
+            mock_git.assert_called_once_with(["add", "--all"], "/tmp/work")
+
+    def test_work_one_orchestrates_all_phases_in_order(self):
+        cfg = _make_cfg("/tmp/unused")
+        gh = unittest.mock.Mock()
+        issue = {"number": 12, "title": "Fix pie", "html_url": "https://example.com/12"}
+        order = []
+
+        def rec(name, result=None):
+            def _fn(*args, **kwargs):
+                order.append(name)
+                return result
+            return _fn
+
+        with unittest.mock.patch.object(tick, "_claim_issue", side_effect=rec("claim")), \
+                unittest.mock.patch.object(
+                    tick,
+                    "_prepare_workspace",
+                    side_effect=rec("prepare", ("/w", "/a", "main", "https://r", "lane/issue-12")),
+                ), unittest.mock.patch.object(
+                    tick, "_run_agent_phase", side_effect=rec("agent", "plan-text")
+                ), unittest.mock.patch.object(
+                    tick, "_verify_and_build_pr_body", side_effect=rec("verify", "pr-body")
+                ), unittest.mock.patch.object(
+                    tick, "_publish_pull_request", side_effect=rec("publish", {"number": 77})
+                ):
+            pr = tick.work_one(cfg, gh, issue, deadline=9999.0)
+
+        self.assertEqual(pr, {"number": 77})
+        self.assertEqual(order, ["claim", "prepare", "agent", "verify", "publish"])
+
+
+class TickHelpers(unittest.TestCase):
+    def test_acquire_tick_lock_succeeds_and_returns_none_when_contended(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = tick._acquire_tick_lock(d)
+            self.assertIsNotNone(lock)
+            try:
+                stderr = io.StringIO()
+                with unittest.mock.patch.object(tick.sys, "stderr", stderr):
+                    second = tick._acquire_tick_lock(d)
+                self.assertIsNone(second)
+                self.assertIn("another tick is running; skipping", stderr.getvalue())
+            finally:
+                lock.close()
+
+            # After release, acquiring again succeeds
+            lock2 = tick._acquire_tick_lock(d)
+            self.assertIsNotNone(lock2)
+            lock2.close()
+
+    def test_select_trusted_issue_chunks_skips_and_clears_trusted_skip(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            # Pre-seed an older skip for issue 12 so we verify clear_skip removes it
+            status.record_skip(d, 12, "edited_after_label", status.SKIP_REASONS["edited_after_label"])
+            queue = [{"number": n} for n in range(1, 13)]
+            gh = unittest.mock.Mock()
+            gh.untrusted_reason.side_effect = [
+                "edited after it was labelled" if n < 12 else None for n in range(1, 13)
+            ]
+
+            with unittest.mock.patch.object(tick.report, "send"), \
+                    unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
+                issue, skipped, last_skip = tick._select_trusted_issue(cfg, gh, queue)
+
+            self.assertEqual(issue, {"number": 12})
+            self.assertEqual(skipped, set(range(1, 12)))
+            self.assertEqual(last_skip[0], 11)
+            self.assertEqual(last_skip[1], "edited_after_label")
+            self.assertEqual(
+                [call.args[0] for call in gh.prefetch_trust_views.call_args_list],
+                [list(range(1, 11)), [11, 12]],
+            )
+            self.assertNotIn("12", status.load(d)["reported_skips"])
+
+    def test_select_trusted_issue_returns_none_when_all_untrusted(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            queue = [{"number": 1}, {"number": 2}]
+            gh = unittest.mock.Mock()
+            gh.untrusted_reason.side_effect = ["no label event", "retitled after it was labelled"]
+
+            with unittest.mock.patch.object(tick.report, "send"), \
+                    unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
+                issue, skipped, last_skip = tick._select_trusted_issue(cfg, gh, queue)
+
+            self.assertIsNone(issue)
+            self.assertEqual(skipped, {1, 2})
+            self.assertEqual(last_skip[0], 2)
+            self.assertEqual(last_skip[1], "retitled_after_label")
+
+    def test_finish_idle_tick_handles_empty_and_skipped_queues(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            status.record_skip(d, 99, "no_label_event", status.SKIP_REASONS["no_label_event"])
+            stderr = io.StringIO()
+            with unittest.mock.patch.object(tick.sys, "stderr", stderr):
+                out = tick._finish_idle_tick(
+                    cfg, set(), (None, None, None), "queue empty; back to sleep"
+                )
+            self.assertEqual(out, "idle")
+            state = status.load(d)
+            self.assertEqual(state["reported_skips"], {})
+            self.assertEqual(state["last"]["outcome"], "idle")
+            self.assertIsNone(state["last"]["reason_code"])
+            self.assertIn("queue empty; back to sleep", stderr.getvalue())
+
+            status.record_skip(d, 7, "no_label_event", status.SKIP_REASONS["no_label_event"])
+            status.record_skip(d, 8, "edited_after_label", status.SKIP_REASONS["edited_after_label"])
+            with unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
+                out2 = tick._finish_idle_tick(
+                    cfg,
+                    {7},
+                    (7, "no_label_event", status.SKIP_REASONS["no_label_event"]),
+                    "no trusted issue in the queue; back to sleep",
+                )
+            self.assertEqual(out2, "idle")
+            state2 = status.load(d)
+            self.assertEqual(set(state2["reported_skips"].keys()), {"7"})
+            self.assertEqual(state2["last"]["issue_number"], 7)
+            self.assertEqual(state2["last"]["reason_code"], "no_label_event")
+
+    def test_record_stopped_issue_suppresses_comment_failure_and_persists_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            gh = unittest.mock.Mock()
+            gh.comment.side_effect = RuntimeError("github down")
+            err = tick.Rejected("no tests", code="missing_tests")
+
+            with unittest.mock.patch.object(tick.report, "send") as send, \
+                    unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
+                out = tick._record_stopped_issue(cfg, gh, 33, err)
+
+            self.assertEqual(out, "stopped")
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[1], "error")
+            self.assertIn("missing_tests", send.call_args.args[2])
+            state = status.load(d)
+            self.assertEqual(state["last"]["outcome"], "stopped")
+            self.assertEqual(state["last"]["issue_number"], 33)
+            self.assertEqual(state["last"]["reason_code"], "missing_tests")
+
+    def test_record_crashed_tick_persists_and_suppresses_oserror(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            tick._record_crashed_tick(cfg, 44, RuntimeError("boom"))
+            state = status.load(d)
+            self.assertEqual(state["last"]["outcome"], "crashed")
+            self.assertEqual(state["last"]["issue_number"], 44)
+            self.assertEqual(state["last"]["reason_code"], "internal_error")
+
+            with unittest.mock.patch.object(
+                tick.status_mod, "finish_tick", side_effect=OSError("disk full")
+            ):
+                # Must not raise
+                tick._record_crashed_tick(cfg, 44, RuntimeError("boom"))
+
+    def test_tick_returns_busy_when_locked_and_records_crash_on_unhandled_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            lock = tick._acquire_tick_lock(d)
+            try:
+                with unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
+                    self.assertEqual(tick.tick(cfg), "busy")
+            finally:
+                lock.close()
+
+            fake_gh = unittest.mock.Mock()
+            fake_gh.mint.side_effect = KeyError("unexpected")
+            with unittest.mock.patch.object(tick, "GitHub", return_value=fake_gh):
+                with self.assertRaises(KeyError):
+                    tick.tick(cfg)
+            state = status.load(d)
+            self.assertEqual(state["last"]["outcome"], "crashed")
+            self.assertIsNone(state["last"]["issue_number"])
+            self.assertEqual(state["last"]["reason_code"], "internal_error")
+
+
+if __name__ == "__main__":
+    unittest.main()
