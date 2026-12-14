@@ -212,22 +212,22 @@ class TickOrchestrationTests(unittest.TestCase):
             self.assertEqual(persisted["last"]["issue_number"], 6)
             self.assertEqual(persisted["last"]["reason_code"], "edited_after_label")
 
-    def test_tick_prefetches_trust_views_and_works_without_redundant_get(self):
-        """Verify tick prefetches trust views and skips redundant REST GET re-checks."""
+    def test_single_pass_trust_check_skips_untrusted_and_works_trusted_issue(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
-            skipped_issue = {
-                "number": 11,
-                "title": "Edited",
-                "html_url": "https://example.com/11",
-            }
-            ready_issue = {
+            untrusted = {
                 "number": 12,
-                "title": "Raw",
+                "title": "Edited",
                 "html_url": "https://example.com/12",
             }
+            trusted = {
+                "number": 13,
+                "title": "Raw title",
+                "body": "Raw body",
+                "html_url": "https://example.com/13",
+            }
             gh = unittest.mock.Mock()
-            gh.queue.return_value = [skipped_issue, ready_issue]
+            gh.queue.return_value = [untrusted, trusted]
             gh.untrusted_reason.side_effect = ["edited after it was labelled", None]
             gh.visible = {"title": "Verified title", "body": "Verified body"}
             sent = []
@@ -245,12 +245,18 @@ class TickOrchestrationTests(unittest.TestCase):
             ):
                 self.assertEqual(tick.tick(cfg), "pr")
 
-            gh.prefetch_trust_views.assert_called_once_with([11, 12])
-            self.assertEqual(gh.untrusted_reason.call_count, 2)
+            gh.prefetch_trust_views.assert_called_once_with([12, 13])
+            self.assertEqual(
+                gh.untrusted_reason.call_args_list,
+                [
+                    unittest.mock.call(12, cfg.label),
+                    unittest.mock.call(13, cfg.label),
+                ],
+            )
             gh.call.assert_not_called()
             work_one.assert_called_once()
             passed_issue = work_one.call_args.args[2]
-            self.assertEqual(passed_issue["number"], 12)
+            self.assertEqual(passed_issue["number"], 13)
             self.assertEqual(passed_issue["title"], "Verified title")
             self.assertEqual(passed_issue["body"], "Verified body")
             self.assertEqual(len(sent), 1)
@@ -258,7 +264,8 @@ class TickOrchestrationTests(unittest.TestCase):
             self.assertIn("edited_after_label", sent[0][2])
             persisted = status.load(cfg.workdir)
             self.assertEqual(persisted["last"]["outcome"], "pr")
-            self.assertEqual(persisted["last"]["issue_number"], 12)
+            self.assertEqual(persisted["last"]["issue_number"], 13)
+            self.assertIsNone(persisted["last"]["reason_code"])
 
     def test_tick_succeeds_and_records_pr_outcome(self):
         with tempfile.TemporaryDirectory() as d:
