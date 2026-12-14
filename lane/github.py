@@ -30,6 +30,22 @@ def app_jwt(app_id: str, key_path: str, now=None) -> str:
     return header + "." + claims + "." + _b64url(sig)
 
 
+class GitHubRequestError(ValueError):
+    """A GitHub call violated URL or path safety rules."""
+
+    def __init__(self, message: str, code: str):
+        super().__init__(message)
+        self.code = code
+
+
+class GitHubAPIError(RuntimeError):
+    """The GitHub API returned an HTTP error."""
+
+    def __init__(self, message: str, code: str = "github_api_error"):
+        super().__init__(message)
+        self.code = code
+
+
 class GitHub:
     def __init__(self, api: str, repo: str, token: str = "", opener=None):
         self.api = api.rstrip("/")
@@ -39,10 +55,16 @@ class GitHub:
 
     def call(self, method: str, path: str, body=None, auth: str = ""):
         if not path.startswith("/") or path.startswith("//"):
-            raise ValueError("GitHub calls require a path starting with a single slash")
+            raise GitHubRequestError(
+                "GitHub calls require a path starting with a single slash",
+                code="invalid_github_path",
+            )
         url = self.api + path
         if not url.startswith("https://"):
-            raise ValueError("GitHub calls go over https only")
+            raise GitHubRequestError(
+                "GitHub calls go over https only",
+                code="insecure_github_url",
+            )
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(url, data=data, method=method)  # noqa: S310 - https enforced above
         req.add_header("Accept", "application/vnd.github+json")
@@ -56,7 +78,7 @@ class GitHub:
                 raw = resp.read()
         except urllib.error.HTTPError as err:
             detail = err.read().decode(errors="replace")[:300]
-            raise RuntimeError(f"GitHub {method} {path} -> {err.code}: {detail}") from None
+            raise GitHubAPIError(f"GitHub {method} {path} -> {err.code}: {detail}") from None
         return json.loads(raw) if raw else None
 
     def mint(self, app_id: str, installation_id: str, key_path: str) -> str:
