@@ -52,6 +52,8 @@ class GitHub:
         self.repo = repo
         self.token = token
         self._open = opener or urllib.request.urlopen
+        self._permissions = {}
+        self._trust_views = {}
 
     def call(self, method: str, path: str, body=None, auth: str = ""):
         if not path.startswith("/") or path.startswith("//"):
@@ -111,7 +113,10 @@ class GitHub:
         write access can label it. An edit after labelling voids the label.
         On success, self.visible holds GitHub's rendered title and body.
         """
-        issue = self._trust_view(number)
+        if number in self._trust_views:
+            issue = self._trust_views.pop(number)
+        else:
+            issue = self._trust_view(number)
         if not issue:
             return "issue not readable"
         nodes = [e for e in issue["timelineItems"]["nodes"] if e]
@@ -124,21 +129,53 @@ class GitHub:
             self.visible = {"title": issue.get("title", ""), "body": issue.get("bodyText", "")}
         return reason
 
+    def prefetch_trust_views(self, numbers):
+        """Batch up to 10 validated issue trust views per GraphQL call into self._trust_views."""
+        validated = []
+        seen = set()
+        for n in numbers:
+            if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+                raise GitHubRequestError(
+                    f"invalid issue number: {n!r}",
+                    code="invalid_issue_number",
+                )
+            if n not in seen:
+                seen.add(n)
+                validated.append(n)
+        if not validated:
+            return
+        owner, name = self.repo.split("/")
+        for offset in range(0, len(validated), 10):
+            chunk = validated[offset:offset + 10]
+            aliases = [(f"i{idx}", num) for idx, num in enumerate(chunk)]
+            fields = " ".join(
+                f"{alias}: issue(number: {num}){{{_TRUST_FIELDS}}}"
+                for alias, num in aliases
+            )
+            q = f"query($o:String!,$n:String!){{repository(owner:$o,name:$n){{{fields}}}}}"
+            data = self.call("POST", "/graphql", body={"query": q, "variables": {
+                "o": owner, "n": name}})
+            repo = _graphql_repository(data)
+            for alias, num in aliases:
+                self._trust_views[num] = repo.get(alias)
+
     def _trust_view(self, number: int):
         owner, name = self.repo.split("/")
-        q = """query($o:String!,$n:String!,$i:Int!){repository(owner:$o,name:$n){issue(number:$i){
-          lastEditedAt title body bodyText timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{
-            ... on LabeledEvent{createdAt label{name} actor{login}}
-            ... on RenamedTitleEvent{createdAt}}}}}}"""
+        q = f"query($o:String!,$n:String!,$i:Int!){{repository(owner:$o,name:$n){{issue(number:$i){{{_TRUST_FIELDS}}}}}}}"
         data = self.call("POST", "/graphql", body={"query": q, "variables": {
             "o": owner, "n": name, "i": number}})
-        return (((data or {}).get("data") or {}).get("repository") or {}).get("issue")
+        return _graphql_repository(data).get("issue")
 
     def _labeller_reason(self, event):
         actor = (event.get("actor") or {}).get("login", "")
         if not actor:
             return "label applied by an unknown actor"
-        perm = self.call("GET", f"/repos/{self.repo}/collaborators/{actor}/permission")
+        if actor in self._permissions:
+            perm = self._permissions[actor]
+        else:
+            perm = self.call("GET", f"/repos/{self.repo}/collaborators/{actor}/permission")
+            if isinstance(perm, dict):
+                self._permissions[actor] = perm
         if (perm or {}).get("permission") not in ("admin", "maintain", "write"):
             return f"labelled by {actor}, who has no write access"
         return None
@@ -159,6 +196,28 @@ class GitHub:
     def app_slug(self, app_id: str, key_path: str) -> str:
         return self.call("GET", "/app", auth="Bearer " + app_jwt(app_id, key_path))["slug"]
 
+
+_TRUST_FIELDS = (
+    "lastEditedAt title body bodyText "
+    "timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{"
+    "... on LabeledEvent{createdAt label{name} actor{login}} "
+    "... on RenamedTitleEvent{createdAt}}}"
+)
+
+
+def _graphql_repository(data):
+    """Extract data.repository from a GraphQL response, surfacing errors when missing/null."""
+    payload = data if isinstance(data, dict) else {}
+    gql_data = payload.get("data")
+    repo = gql_data.get("repository") if isinstance(gql_data, dict) else None
+    if isinstance(repo, dict):
+        return repo
+    if payload.get("errors"):
+        raise GitHubAPIError(
+            f"GitHub POST /graphql -> errors: {str(payload['errors'])[:300]}",
+            code="github_api_error",
+        )
+    return {}
 
 HIDDEN = re.compile(r"<!--|<details\b|<summary\b|<[A-Za-z][^>]*\bhidden\b|\[[^\]]*\]:\s*\S", re.I)
 

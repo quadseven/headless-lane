@@ -44,9 +44,10 @@ FAILURE_REASONS = {
     # 2 RuntimeError sites (lane/tick.py git() and lane/github.py GitHub.call())
     "git_error": "a git command failed",
     "github_api_error": "a GitHub API request failed",
-    # 2 ValueError sites in lane/github.py
+    # 3 ValueError sites in lane/github.py
     "invalid_github_path": "an invalid GitHub API path was requested",
     "insecure_github_url": "a non-HTTPS GitHub API URL was rejected",
+    "invalid_issue_number": "an invalid GitHub issue number was requested",
     # Operational / fallback codes
     "timeout": "the wall-clock cap was reached",
     "rejected": "the lane refused the change",

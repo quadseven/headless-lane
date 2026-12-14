@@ -95,6 +95,7 @@ Everything is configuration read from the environment by `lane/config.py` and
 | `LANE_AGENT_CMD` | no | `claude -p --output-format json --max-turns 40 --permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep --disallowedTools Bash,WebFetch,WebSearch,'Read(~/**)','Edit(~/**)','Write(~/**)'` | Coding agent command, fed the prompt on stdin |
 | `LANE_AGENT_USER` | no | `""` (same user; `deploy/setup.sh` defaults to `lane-agent`) | Unprivileged Unix user to run the agent and checks as |
 | `LANE_MAX_MINUTES` | no | `15` | Wall-clock cap in minutes for one ticket |
+| `LANE_HEARTBEAT_SECONDS` | no | `120.0` | Interval in seconds between agent heartbeat reports and status updates (`0` disables) |
 | `LANE_TICK_SECRET_PATH` | no | `/var/lib/headless-lane/tick-secret` | Path to the shared secret required by `POST /tick` |
 | `LANE_HEARTBEAT_SECONDS` | no | `120.0` | Interval in seconds between heartbeat reports during an active tick (`0` disables) |
 | `LANE_HOST` | no | `127.0.0.1` | Bind address for `lane/server.py` (the Sprite proxy reaches loopback) |
