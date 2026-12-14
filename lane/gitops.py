@@ -69,17 +69,14 @@ def changed_files(cwd: str | os.PathLike[str]) -> list[str]:
     (``C``).
     """
     out = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd)
-    records = out.split("\0")
+    it = iter(out.split("\0"))
     files: list[str] = []
-    i = 0
-    while i < len(records):
-        rec = records[i]
-        i += 1
+    for rec in it:
         if len(rec) < 4:
             continue
         files.append(rec[3:])
         if rec[0] in "RC" or rec[1] in "RC":  # rename/copy: the source follows
-            if i < len(records) and records[i]:
-                files.append(records[i])
-            i += 1
+            src = next(it, "")
+            if src:
+                files.append(src)
     return files
