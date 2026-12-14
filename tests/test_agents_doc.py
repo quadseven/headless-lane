@@ -20,6 +20,25 @@ def _repo_section(text: str) -> str:
     return after
 
 
+def _expected_layout_paths() -> set[str]:
+    """Return repo-relative paths for all lane/ Python modules and deploy/ scripts and config files."""
+    expected: set[str] = set()
+    for directory, suffixes in (
+        (ROOT / "lane", (".py",)),
+        (ROOT / "deploy", (".sh", ".py", ".json")),
+    ):
+        for entry in directory.rglob("*"):
+            if not entry.is_file() or entry.name == "__init__.py":
+                continue
+            if entry.suffix not in suffixes:
+                continue
+            rel = entry.relative_to(ROOT)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            expected.add(rel.as_posix())
+    return expected
+
+
 class AgentsDoc(unittest.TestCase):
     """Verify AGENTS.md preserves managed markers and documents accurate repo facts."""
 
@@ -87,6 +106,18 @@ class AgentsDoc(unittest.TestCase):
             missing,
             [],
             f"AGENTS.md is missing documented FORBIDDEN_PREFIXES: {missing}",
+        )
+
+    def test_lane_and_deploy_files_are_documented(self):
+        """Assert every non-__init__.py lane/ module and deploy/ file is documented below fleet-rules."""
+        expected = _expected_layout_paths()
+        self.assertTrue(expected, "expected lane/ and deploy/ files to check against AGENTS.md")
+        documented = extract_repo_paths(_repo_section(AGENTS.read_text(encoding="utf-8")))
+        missing = sorted(expected - documented)
+        self.assertEqual(
+            missing,
+            [],
+            f"AGENTS.md is missing documented lane/ or deploy/ paths: {missing}",
         )
 
 
