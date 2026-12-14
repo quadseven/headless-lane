@@ -1,0 +1,342 @@
+"""Unit tests for lane.checks validation helpers and lane.errors exceptions."""
+
+import io
+import types
+import unittest
+import unittest.mock
+
+from lane import checks, errors, tick
+
+
+def _proc(
+    returncode: int = 0, stdout: str = "", stderr: str = ""
+) -> types.SimpleNamespace:
+    """Return a minimal subprocess result double."""
+    return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def _summary(
+    ran: int,
+    status: str,
+    details: str = "",
+    *,
+    newline: str = "\n",
+    prefix: str = "",
+) -> str:
+    """Build a unittest stderr summary footer."""
+    tail = f"{status} ({details})" if details else status
+    unit = "test" if ran == 1 else "tests"
+    return (
+        f"{prefix}"
+        f"{'-' * 70}{newline}"
+        f"Ran {ran} {unit} in 0.012s{newline}"
+        f"{newline}"
+        f"{tail}{newline}"
+    )
+
+
+class RejectedErrorTests(unittest.TestCase):
+    """Verify Rejected stores its message and reason code."""
+
+    def test_default_and_explicit_codes(self):
+        default_err = errors.Rejected("not good enough")
+        self.assertEqual(str(default_err), "not good enough")
+        self.assertEqual(default_err.code, "rejected")
+
+        coded_err = errors.Rejected("no tests", code="missing_tests")
+        self.assertEqual(str(coded_err), "no tests")
+        self.assertEqual(coded_err.code, "missing_tests")
+
+
+class SplitChangesTests(unittest.TestCase):
+    """Verify change-set partitioning and guardrail rejections."""
+
+    def test_valid_split(self):
+        tests, other = checks.split_changes(
+            ["tests/test_a.py", "kitchen/a.py", "tests/test_b.py", "README.md"],
+            deleted=["tests/test_b.py"],
+        )
+        self.assertEqual(tests, ["tests/test_a.py", "tests/test_b.py"])
+        self.assertEqual(other, ["kitchen/a.py", "README.md"])
+
+    def test_rejects_forbidden_prefixes(self):
+        for path in (
+            ".github/workflows/test.yml",
+            "lane/tick.py",
+            "deploy/setup.sh",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(errors.Rejected) as ctx:
+                    checks.split_changes(["tests/test_a.py", path])
+                self.assertEqual(ctx.exception.code, "forbidden_path_modified")
+                self.assertIn(path, str(ctx.exception))
+
+    def test_rejects_missing_tests(self):
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks.split_changes(["kitchen/a.py"])
+        self.assertEqual(ctx.exception.code, "missing_tests")
+
+    def test_rejects_only_deleted_tests(self):
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks.split_changes(
+                ["tests/test_old.py", "kitchen/a.py"],
+                deleted=["tests/test_old.py"],
+            )
+        self.assertEqual(ctx.exception.code, "missing_tests")
+
+    def test_rejects_only_tests_changed(self):
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks.split_changes(["tests/test_a.py"])
+        self.assertEqual(ctx.exception.code, "only_tests_changed")
+
+
+class ParseUnittestResultTests(unittest.TestCase):
+    """Verify parsing of unittest summary footers."""
+
+    def test_parses_ok_footer(self):
+        res = checks.parse_unittest_result(_summary(5, "OK", prefix=".....\n"))
+        self.assertEqual(
+            res,
+            {
+                "ran": 5,
+                "status": "OK",
+                "failures": 0,
+                "errors": 0,
+                "skipped": 0,
+                "expected_failures": 0,
+                "unexpected_successes": 0,
+            },
+        )
+
+    def test_parses_failed_with_all_detail_counters(self):
+        details = (
+            "failures=1, errors=2, skipped=3, "
+            "expected failures=4, unexpected successes=5"
+        )
+        res = checks.parse_unittest_result(_summary(15, "FAILED", details))
+        self.assertEqual(
+            res,
+            {
+                "ran": 15,
+                "status": "FAILED",
+                "failures": 1,
+                "errors": 2,
+                "skipped": 3,
+                "expected_failures": 4,
+                "unexpected_successes": 5,
+            },
+        )
+
+    def test_parses_no_tests_ran(self):
+        res = checks.parse_unittest_result(_summary(0, "NO TESTS RAN"))
+        self.assertEqual(
+            res,
+            {
+                "ran": 0,
+                "status": "NO TESTS RAN",
+                "failures": 0,
+                "errors": 0,
+                "skipped": 0,
+                "expected_failures": 0,
+                "unexpected_successes": 0,
+            },
+        )
+
+    def test_parses_crlf_line_endings(self):
+        stderr = _summary(1, "FAILED", "failures=1", newline="\r\n", prefix="F\r\n")
+        res = checks.parse_unittest_result(stderr)
+        self.assertIsNotNone(res)
+        if res is not None:
+            self.assertEqual(res["ran"], 1)
+            self.assertEqual(res["status"], "FAILED")
+            self.assertEqual(res["failures"], 1)
+
+    def test_returns_none_for_malformed_details(self):
+        for bad_details in (
+            "failures",
+            "unknown=1",
+            "failures=abc",
+            "failures=1, bogus=2",
+        ):
+            with self.subTest(details=bad_details):
+                self.assertIsNone(
+                    checks.parse_unittest_result(_summary(1, "FAILED", bad_details))
+                )
+
+    def test_returns_none_for_unparseable_stderr(self):
+        for stderr in (
+            None,
+            "",
+            "SyntaxError: invalid syntax\n",
+            f"{'-' * 69}\nRan 1 test in 0.001s\n\nOK\n",
+            _summary(1, "OK") + "trailing output\n",
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertIsNone(checks.parse_unittest_result(stderr))
+
+
+class ValidateRedResultTests(unittest.TestCase):
+    """Verify red-phase validation rules."""
+
+    def test_accepts_valid_red_failure_variants(self):
+        for counters in (
+            {"failures": 1, "errors": 0, "unexpected_successes": 0},
+            {"failures": 0, "errors": 1, "unexpected_successes": 0},
+            {"failures": 0, "errors": 0, "unexpected_successes": 1},
+        ):
+            res = {
+                "ran": 2,
+                "status": "FAILED",
+                "skipped": 0,
+                "expected_failures": 0,
+                **counters,
+            }
+            with self.subTest(counters=counters):
+                checks._validate_red_result(_proc(returncode=1), res)
+
+    def test_rejects_passing_on_base(self):
+        res = checks.parse_unittest_result(_summary(1, "OK"))
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks._validate_red_result(_proc(returncode=0), res)
+        self.assertEqual(ctx.exception.code, "tests_pass_on_base")
+
+    def test_rejects_unparseable_summary(self):
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks._validate_red_result(_proc(returncode=1), None)
+        self.assertEqual(ctx.exception.code, "red_check_invalid")
+
+    def test_rejects_zero_tests_ran(self):
+        res = checks.parse_unittest_result(_summary(0, "NO TESTS RAN"))
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks._validate_red_result(_proc(returncode=1), res)
+        self.assertEqual(ctx.exception.code, "red_check_invalid")
+
+    def test_rejects_non_failed_status(self):
+        res = checks.parse_unittest_result(_summary(1, "OK"))
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks._validate_red_result(_proc(returncode=1), res)
+        self.assertEqual(ctx.exception.code, "red_check_invalid")
+
+    def test_rejects_failed_with_zero_failure_counts(self):
+        res = {
+            "ran": 1,
+            "status": "FAILED",
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0,
+            "expected_failures": 0,
+            "unexpected_successes": 0,
+        }
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks._validate_red_result(_proc(returncode=1), res)
+        self.assertEqual(ctx.exception.code, "red_check_invalid")
+
+    def test_rejects_skipped_tests(self):
+        res = checks.parse_unittest_result(
+            _summary(2, "FAILED", "failures=1, skipped=1")
+        )
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks._validate_red_result(_proc(returncode=1), res)
+        self.assertEqual(ctx.exception.code, "red_check_invalid")
+
+
+class ValidateGreenResultTests(unittest.TestCase):
+    """Verify green-phase validation rules and stderr logging."""
+
+    def setUp(self):
+        parsed = checks.parse_unittest_result(_summary(3, "FAILED", "failures=1"))
+        self.assertIsNotNone(parsed)
+        self.red_res = parsed or {}
+
+    def test_accepts_valid_green_pass(self):
+        green_res = checks.parse_unittest_result(_summary(3, "OK"))
+        checks._validate_green_result(_proc(returncode=0), green_res, self.red_res)
+
+        more_res = checks.parse_unittest_result(_summary(5, "OK"))
+        checks._validate_green_result(_proc(returncode=0), more_res, self.red_res)
+
+    def test_rejects_nonzero_returncode_and_logs_tail_to_stderr(self):
+        buf = io.StringIO()
+        long_output = "A" * 1600 + "TAIL_MARKER"
+        with unittest.mock.patch.object(checks.sys, "stderr", buf):
+            with self.assertRaises(errors.Rejected) as ctx:
+                checks._validate_green_result(
+                    _proc(returncode=1, stdout=long_output, stderr=""),
+                    None,
+                    self.red_res,
+                )
+        self.assertEqual(ctx.exception.code, "checks_failed")
+        logged = buf.getvalue()
+        self.assertIn("TAIL_MARKER", logged)
+        self.assertLessEqual(len(logged.rstrip("\n")), 1500)
+
+    def test_rejects_unparseable_summary_and_logs_stderr(self):
+        buf = io.StringIO()
+        with unittest.mock.patch.object(checks.sys, "stderr", buf):
+            with self.assertRaises(errors.Rejected) as ctx:
+                checks._validate_green_result(
+                    _proc(returncode=0, stderr="unparseable output"),
+                    None,
+                    self.red_res,
+                )
+        self.assertEqual(ctx.exception.code, "green_check_invalid")
+        self.assertIn("unparseable output", buf.getvalue())
+
+    def test_rejects_zero_tests_ran_and_logs_stderr(self):
+        buf = io.StringIO()
+        green_res = checks.parse_unittest_result(_summary(0, "NO TESTS RAN"))
+        with unittest.mock.patch.object(checks.sys, "stderr", buf):
+            with self.assertRaises(errors.Rejected) as ctx:
+                checks._validate_green_result(
+                    _proc(returncode=0, stderr="NO TESTS RAN"),
+                    green_res,
+                    self.red_res,
+                )
+        self.assertEqual(ctx.exception.code, "green_check_invalid")
+        self.assertIn("NO TESTS RAN", buf.getvalue())
+
+    def test_rejects_non_ok_status_and_logs_stderr(self):
+        buf = io.StringIO()
+        green_res = checks.parse_unittest_result(_summary(3, "FAILED", "failures=1"))
+        with unittest.mock.patch.object(checks.sys, "stderr", buf):
+            with self.assertRaises(errors.Rejected) as ctx:
+                checks._validate_green_result(
+                    _proc(returncode=0, stderr="FAILED"),
+                    green_res,
+                    self.red_res,
+                )
+        self.assertEqual(ctx.exception.code, "green_check_invalid")
+        self.assertIn("FAILED", buf.getvalue())
+
+    def test_rejects_skipped_and_expected_failures(self):
+        for details in ("skipped=1", "expected failures=1"):
+            green_res = checks.parse_unittest_result(_summary(3, "OK", details))
+            with self.subTest(details=details):
+                with self.assertRaises(errors.Rejected) as ctx:
+                    checks._validate_green_result(
+                        _proc(returncode=0), green_res, self.red_res
+                    )
+                self.assertEqual(ctx.exception.code, "green_check_invalid")
+
+    def test_rejects_fewer_tests_than_red(self):
+        green_res = checks.parse_unittest_result(_summary(2, "OK"))
+        with self.assertRaises(errors.Rejected) as ctx:
+            checks._validate_green_result(_proc(returncode=0), green_res, self.red_res)
+        self.assertEqual(ctx.exception.code, "green_check_invalid")
+
+
+class BackwardsCompatibilityTests(unittest.TestCase):
+    """Verify lane.tick re-exports lane.errors and lane.checks symbols unchanged."""
+
+    def test_tick_reexports_errors_and_checks_symbols(self):
+        self.assertIs(tick.Rejected, errors.Rejected)
+        self.assertIs(tick.FORBIDDEN_PREFIXES, checks.FORBIDDEN_PREFIXES)
+        self.assertIs(tick._UNITTEST_SUMMARY, checks._UNITTEST_SUMMARY)
+        self.assertIs(tick.split_changes, checks.split_changes)
+        self.assertIs(tick.parse_unittest_result, checks.parse_unittest_result)
+        self.assertIs(tick._validate_red_result, checks._validate_red_result)
+        self.assertIs(tick._validate_green_result, checks._validate_green_result)
+
+
+if __name__ == "__main__":
+    unittest.main()
