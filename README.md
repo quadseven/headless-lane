@@ -114,6 +114,10 @@ Any other path returns `404` (`{"error": "not found"}`).
 
 ## Run it
 
+Create the lane's GitHub App from `deploy/app-manifest.json` (which requests
+`contents: write`, `issues: write`, `pull_requests: write`, `metadata: read`, and no
+webhook events), install it on the single target repository, and generate a private key.
+
 Before running `deploy/setup.sh` on the Sprite, two prerequisites must be in place:
 
 1. Place the GitHub App private key at `/var/lib/headless-lane/app.pem` (non-empty;
@@ -165,6 +169,7 @@ python3 -m unittest discover -s tests -t .
 
 The lane's own tests cover the queue filter, the PR body format, the change-set rules,
 the red-then-green proof against a real git repository, the tick secret, the App JWT
-signature, and keeping `README.md` in sync with `lane/` and the repository tree.
+signature, and keeping `README.md` and `AGENTS.md` in sync with `lane/`, `deploy/`, and
+the repository tree (`tests/test_readme_doc.py` and `tests/test_agents_doc.py`).
 `kitchen/` is the small Thanksgiving codebase the starter issues are about;
 `python3 -m kitchen 12 8` prints a thaw, roast and gravy plan.
