@@ -29,8 +29,8 @@ class ServerHandlers(unittest.TestCase):
 
         self.workdir = os.path.join(self._tmpdir.name, "work")
         self.secret_path = os.path.join(self._tmpdir.name, "tick-secret")
-        self.valid_secret = "unit-test-shared-token"  # noqa: S105
-        pathlib.Path(self.secret_path).write_text(self.valid_secret + "\n", encoding="utf-8")
+        self.tick_header = "unit-test-header-value"
+        pathlib.Path(self.secret_path).write_text(self.tick_header + "\n", encoding="utf-8")
 
         self.cfg = config.load(
             {
@@ -108,7 +108,7 @@ class ServerHandlers(unittest.TestCase):
             return "idle"
 
         with unittest.mock.patch.object(server.tick_mod, "tick", side_effect=fake_tick):
-            code, body = self._request("POST", "/tick", headers={"X-Tick-Secret": self.valid_secret})
+            code, body = self._request("POST", "/tick", headers={"X-Tick-Secret": self.tick_header})
             self.assertEqual(code, 202)
             self.assertEqual(body, {"started": True})
             self.assertTrue(done.wait(timeout=5), "background tick did not execute")
@@ -127,7 +127,7 @@ class ServerHandlers(unittest.TestCase):
 
         with unittest.mock.patch.object(server.tick_mod, "tick", side_effect=blocking_tick):
             code1, body1 = self._request(
-                "POST", "/tick", headers={"X-Tick-Secret": self.valid_secret}
+                "POST", "/tick", headers={"X-Tick-Secret": self.tick_header}
             )
             self.assertEqual(code1, 202)
             self.assertEqual(body1, {"started": True})
@@ -140,13 +140,13 @@ class ServerHandlers(unittest.TestCase):
 
             status.finish_tick(self.workdir, outcome="idle")
             s_code, s_body = self._request(
-                "GET", "/status", headers={"X-Tick-Secret": self.valid_secret}
+                "GET", "/status", headers={"X-Tick-Secret": self.tick_header}
             )
             self.assertEqual(s_code, 200)
             self.assertTrue(s_body["busy"])
 
             code2, body2 = self._request(
-                "POST", "/tick", headers={"X-Tick-Secret": self.valid_secret}
+                "POST", "/tick", headers={"X-Tick-Secret": self.tick_header}
             )
             self.assertEqual(code2, 409)
             self.assertEqual(body2, {"started": False})
@@ -181,7 +181,7 @@ class ServerHandlers(unittest.TestCase):
             return "idle"
 
         with unittest.mock.patch.object(server.tick_mod, "tick", side_effect=ok_tick):
-            code, body = self._request("POST", "/tick", headers={"X-Tick-Secret": self.valid_secret})
+            code, body = self._request("POST", "/tick", headers={"X-Tick-Secret": self.tick_header})
             self.assertEqual(code, 202)
             self.assertEqual(body, {"started": True})
             self.assertTrue(done.wait(timeout=5))
