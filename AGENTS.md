@@ -27,3 +27,5 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 ## Pitfalls
 
 One line per trap that cost an agent a retry or a wrong turn: the trap, the symptom, the fix. Add a regression test or check where code can catch it.
+
+- Raw `ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)` in TLS fixtures triggers CodeQL's insecure SSL/TLS protocol alert (TLSv1 and TLSv1.1 allowed); use `ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)` and set `minimum_version = ssl.TLSVersion.TLSv1_2`.

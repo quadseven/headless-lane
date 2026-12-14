@@ -368,7 +368,8 @@ class GitHubPooling(unittest.TestCase):
                         accepted_sockets += 1
                     return conn, addr
 
-            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             server_ctx.load_cert_chain(certfile=cert, keyfile=key)
             client_ctx = ssl.create_default_context(cafile=cert)
 
