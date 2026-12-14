@@ -637,60 +637,131 @@ def run_agent(cfg, agent_dir, issue, timeout):
 
 # -- the tick ------------------------------------------------------------------
 
-def work_one(cfg, gh, issue, deadline):
-    say = lambda kind, text: report.send(cfg.report_url, kind, text, cfg.repo)
-    n = issue["number"]
-    url = issue["html_url"]
-    status_mod.update_active(cfg.workdir, issue_number=n, stage="claiming")
-    gh.claim(n, cfg.claimed_label,
-             "Claimed by headless-lane. Working it test-first now; a pull request follows,"
-             " and a person merges it.")
-    say("claim", f"claimed #{n} {issue['title']} {url}")
+_TRUST_PREFETCH_CHUNK = 10
 
+
+def _time_left(deadline: float) -> int:
+    """Seconds remaining until deadline, floored at 30 seconds."""
+    return max(30, int(deadline - time.time()))
+
+
+def _claim_issue(cfg, gh, issue) -> None:
+    """Mark the issue claimed on GitHub, update status, and report the claim."""
+    issue_number = issue["number"]
+    status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="claiming")
+    gh.claim(
+        issue_number,
+        cfg.claimed_label,
+        "Claimed by headless-lane. Working it test-first now; a pull request follows,"
+        " and a person merges it.",
+    )
+    report.send(
+        cfg.report_url,
+        "claim",
+        f"claimed #{issue_number} {issue['title']} {issue['html_url']}",
+        cfg.repo,
+    )
+
+
+def _prepare_workspace(cfg, gh, issue_number: int) -> tuple[str, str, str, str, str]:
+    """Clone the repository for the lane and create the agent's plain-file copy."""
     # The lane's clone: root-owned, the only place git ever runs.
-    status_mod.update_active(cfg.workdir, issue_number=n, stage="cloning")
-    work = os.path.join(cfg.workdir, f"issue-{n}")
+    status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="cloning")
+    work = os.path.join(cfg.workdir, f"issue-{issue_number}")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(cfg.workdir, exist_ok=True)
     base = gh.default_branch()
     remote = f"https://github.com/{cfg.repo}.git"
-    git(["clone", "--quiet", "--depth", "50", "--branch", base, remote, work],
-        cfg.workdir, token=gh.token)
-    branch = f"lane/issue-{n}"
+    git(
+        ["clone", "--quiet", "--depth", "50", "--branch", base, remote, work],
+        cfg.workdir,
+        token=gh.token,
+    )
+    branch = f"lane/issue-{issue_number}"
     git(["switch", "-c", branch], work)
 
     # The agent's copy: plain files, no .git, owned by the agent user.
     os.makedirs(cfg.sandbox, exist_ok=True)
-    agent_dir = os.path.join(cfg.sandbox, f"issue-{n}")
+    agent_dir = os.path.join(cfg.sandbox, f"issue-{issue_number}")
     tree_copy(work, agent_dir)
     if cfg.agent_user:
         subprocess.run(["chown", "-R", cfg.agent_user, agent_dir], check=True)
+    return work, agent_dir, base, remote, branch
 
-    left = lambda: max(30, int(deadline - time.time()))
-    status_mod.update_active(cfg.workdir, issue_number=n, stage="agent")
-    say("heartbeat", f"#{n}: agent is writing the failing test")
-    with heartbeat(cfg, n):
-        plan_text = run_agent(cfg, agent_dir, issue, left())
-    status_mod.update_active(cfg.workdir, issue_number=n, stage="verifying")
+
+def _run_agent_phase(cfg, agent_dir: str, issue: dict, deadline: float) -> str:
+    """Run the coding agent under periodic heartbeat reporting."""
+    issue_number = issue["number"]
+    status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="agent")
+    report.send(
+        cfg.report_url,
+        "heartbeat",
+        f"#{issue_number}: agent is writing the failing test",
+        cfg.repo,
+    )
+    with heartbeat(cfg, issue_number):
+        return run_agent(cfg, agent_dir, issue, _time_left(deadline))
+
+
+def _verify_and_build_pr_body(
+    cfg,
+    issue_number: int,
+    work: str,
+    agent_dir: str,
+    plan_text: str,
+    deadline: float,
+) -> str:
+    """Snapshot, verify red/green, sync back, render PR body, and scan for secrets."""
+    status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="verifying")
     snap = work + ".snap"
     changed, deleted = snapshot(agent_dir, work, snap)  # agent processes are reaped
     shutil.rmtree(agent_dir, ignore_errors=True)
     tests, other = split_changes(changed + deleted, deleted)
-    prove_red_green(cfg, work, snap, changed, deleted, tests, min(300, left()))
-    say("red", f"#{n}: new test fails on the base commit ({', '.join(tests)})")
-    say("green", f"#{n}: all checks pass with the fix ({', '.join(other)})")
+    prove_red_green(cfg, work, snap, changed, deleted, tests, min(300, _time_left(deadline)))
+    report.send(
+        cfg.report_url,
+        "red",
+        f"#{issue_number}: new test fails on the base commit ({', '.join(tests)})",
+        cfg.repo,
+    )
+    report.send(
+        cfg.report_url,
+        "green",
+        f"#{issue_number}: all checks pass with the fix ({', '.join(other)})",
+        cfg.repo,
+    )
     sync_back(snap, work, changed, deleted)
     if sorted(changed_files(work)) != sorted(changed + deleted):
-        raise Rejected("the change set moved between the check and the commit", code="changeset_drifted")
+        raise Rejected(
+            "the change set moved between the check and the commit",
+            code="changeset_drifted",
+        )
 
     plan = prbody.last_json_object(plan_text)
     if plan is None:
         raise Rejected("agent gave no PR plan", code="missing_pr_plan")
-    body = prbody.render(n, plan)
-    assert_no_secrets(cfg, [(rel, pathlib.Path(snap, rel).read_bytes()) for rel in changed]
-                      + [("pull request body", body.encode())])
+    body = prbody.render(issue_number, plan)
+    assert_no_secrets(
+        cfg,
+        [(rel, pathlib.Path(snap, rel).read_bytes()) for rel in changed]
+        + [("pull request body", body.encode())],
+    )
+    return body
 
-    status_mod.update_active(cfg.workdir, issue_number=n, stage="opening_pr")
+
+def _publish_pull_request(
+    cfg,
+    gh,
+    issue: dict,
+    work: str,
+    base: str,
+    remote: str,
+    branch: str,
+    body: str,
+) -> dict:
+    """Commit, push, open the pull request, comment on the issue, and report."""
+    issue_number = issue["number"]
+    status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="opening_pr")
     gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)  # fresh token for the push
     slug = gh.app_slug(cfg.app_id, cfg.key_path)
     ident = gh.bot_identity(slug)
@@ -698,12 +769,26 @@ def work_one(cfg, gh, issue, deadline):
     title = prbody.neutral(issue["title"])[:72]
     if prbody.CLOSING.search(title):
         raise Rejected("issue title carries a closing keyword", code="title_closing_keyword")
-    git(["commit", "--quiet", "-m", title, "-m", f"Refs #{n}"], work, ident=ident)
+    git(["commit", "--quiet", "-m", title, "-m", f"Refs #{issue_number}"], work, ident=ident)
     git(["push", "--quiet", remote, f"HEAD:refs/heads/{branch}"], work, token=gh.token)
     pr = gh.open_pr(branch, base, title, body)
-    gh.comment(n, f"Pull request opened: {pr['html_url']}")
-    say("pr", f"#{n}: opened PR #{pr['number']} <{pr['html_url']}>")
+    gh.comment(issue_number, f"Pull request opened: {pr['html_url']}")
+    report.send(
+        cfg.report_url,
+        "pr",
+        f"#{issue_number}: opened PR #{pr['number']} <{pr['html_url']}>",
+        cfg.repo,
+    )
     return pr
+
+
+def work_one(cfg, gh, issue, deadline):
+    issue_number = issue["number"]
+    _claim_issue(cfg, gh, issue)
+    work, agent_dir, base, remote, branch = _prepare_workspace(cfg, gh, issue_number)
+    plan_text = _run_agent_phase(cfg, agent_dir, issue, deadline)
+    body = _verify_and_build_pr_body(cfg, issue_number, work, agent_dir, plan_text, deadline)
+    return _publish_pull_request(cfg, gh, issue, work, base, remote, branch, body)
 
 
 def _report_skip(cfg, issue_number: int, raw_reason: str) -> tuple[str, str]:
@@ -714,15 +799,97 @@ def _report_skip(cfg, issue_number: int, raw_reason: str) -> tuple[str, str]:
     return code, summary
 
 
-def tick(cfg=None):
-    cfg = cfg or config_mod.load()
-    os.makedirs(cfg.workdir, exist_ok=True)
-    lock = open(os.path.join(cfg.workdir, ".tick.lock"), "w")
+def _acquire_tick_lock(workdir: str):
+    """Acquire the non-blocking tick lock file, or return None if already locked."""
+    os.makedirs(workdir, exist_ok=True)
+    lock = open(os.path.join(workdir, ".tick.lock"), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print("another tick is running; skipping", file=sys.stderr)
         lock.close()
+        return None
+    except BaseException:
+        lock.close()
+        raise
+    return lock
+
+
+def _select_eligible_issue(cfg, gh, queue):
+    """Return (issue_or_none, skipped_numbers, last_skip) for the oldest eligible ticket."""
+    skipped_numbers = set()
+    last_skip = (None, None, None)
+    for offset in range(0, len(queue), _TRUST_PREFETCH_CHUNK):  # one ticket per tick, oldest trusted first
+        chunk = queue[offset:offset + _TRUST_PREFETCH_CHUNK]
+        gh.prefetch_trust_views([candidate["number"] for candidate in chunk])
+        for candidate in chunk:
+            why_not = gh.untrusted_reason(candidate["number"], cfg.label)
+            if why_not is None:
+                status_mod.clear_skip(cfg.workdir, candidate["number"])
+                return candidate, skipped_numbers, last_skip
+            code, summary = _report_skip(cfg, candidate["number"], why_not)
+            skipped_numbers.add(candidate["number"])
+            last_skip = (candidate["number"], code, summary)
+    return None, skipped_numbers, last_skip
+
+
+def _finish_idle_tick(cfg, skipped_numbers, last_skip, message: str) -> str:
+    """Prune stale skips, record an idle tick outcome, and log the reason."""
+    status_mod.prune_skips(cfg.workdir, skipped_numbers)
+    if last_skip == (None, None, None):
+        status_mod.finish_tick(cfg.workdir, outcome="idle")
+    else:
+        status_mod.finish_tick(
+            cfg.workdir,
+            outcome="idle",
+            issue_number=last_skip[0],
+            reason_code=last_skip[1],
+            reason_summary=last_skip[2],
+        )
+    print(message, file=sys.stderr)
+    return "idle"
+
+
+def _record_stopped_issue(cfg, gh, issue_number: int, err: BaseException) -> str:
+    """Log, report, comment on GitHub, and persist status for a stopped issue."""
+    print(f"stopped on #{issue_number}: {err!r}", file=sys.stderr)  # full detail: lane log only
+    code, summary = status_mod.classify_error(err)
+    report.send(cfg.report_url, "error", f"#{issue_number}: stopped ({code}): {summary}", cfg.repo)
+    with contextlib.suppress(Exception):
+        gh.comment(
+            issue_number,
+            f"headless-lane stopped without opening a pull request ({code}): {summary}"
+            + "\n\nRemove the `"
+            + cfg.claimed_label
+            + "` label to let the lane try again.",
+        )
+    status_mod.finish_tick(
+        cfg.workdir,
+        outcome="stopped",
+        issue_number=issue_number,
+        reason_code=code,
+        reason_summary=summary,
+    )
+    return "stopped"
+
+
+def _record_crashed_tick(cfg, issue_number, err: BaseException) -> None:
+    """Persist a crashed tick status without masking the original exception."""
+    code, summary = status_mod.classify_error(err)
+    with contextlib.suppress(OSError):
+        status_mod.finish_tick(
+            cfg.workdir,
+            outcome="crashed",
+            issue_number=issue_number,
+            reason_code=code,
+            reason_summary=summary,
+        )
+
+
+def tick(cfg=None):
+    cfg = cfg or config_mod.load()
+    lock = _acquire_tick_lock(cfg.workdir)
+    if lock is None:
         return "busy"
     current_issue = None
     try:
@@ -733,38 +900,17 @@ def tick(cfg=None):
             gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)
             queue = gh.queue(cfg.label, cfg.claimed_label)
             if not queue:
-                status_mod.prune_skips(cfg.workdir, set())
-                status_mod.finish_tick(cfg.workdir, outcome="idle")
-                print("queue empty; back to sleep", file=sys.stderr)
-                return "idle"
-            issue = None
-            skipped_numbers = set()
-            last_skip = (None, None, None)
-            for offset in range(0, len(queue), 10):  # one ticket per tick, oldest trusted first
-                chunk = queue[offset:offset + 10]
-                gh.prefetch_trust_views([candidate["number"] for candidate in chunk])
-                for candidate in chunk:
-                    why_not = gh.untrusted_reason(candidate["number"], cfg.label)
-                    if why_not is None:
-                        issue = candidate
-                        status_mod.clear_skip(cfg.workdir, candidate["number"])
-                        break
-                    code, summary = _report_skip(cfg, candidate["number"], why_not)
-                    skipped_numbers.add(candidate["number"])
-                    last_skip = (candidate["number"], code, summary)
-                if issue is not None:
-                    break
-            if issue is None:
-                status_mod.prune_skips(cfg.workdir, skipped_numbers)
-                status_mod.finish_tick(
-                    cfg.workdir,
-                    outcome="idle",
-                    issue_number=last_skip[0],
-                    reason_code=last_skip[1],
-                    reason_summary=last_skip[2],
+                return _finish_idle_tick(
+                    cfg, set(), (None, None, None), "queue empty; back to sleep"
                 )
-                print("no trusted issue in the queue; back to sleep", file=sys.stderr)
-                return "idle"
+            issue, skipped_numbers, last_skip = _select_eligible_issue(cfg, gh, queue)
+            if issue is None:
+                return _finish_idle_tick(
+                    cfg,
+                    skipped_numbers,
+                    last_skip,
+                    "no trusted issue in the queue; back to sleep",
+                )
             current_issue = issue["number"]
             # The agent reads GitHub's own rendered text from the verified GraphQL snapshot.
             issue = dict(issue, title=gh.visible["title"], body=gh.visible["body"])
@@ -773,32 +919,9 @@ def tick(cfg=None):
                 status_mod.finish_tick(cfg.workdir, outcome="pr", issue_number=issue["number"])
                 return "pr"
             except (Rejected, subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as err:
-                print(f"stopped on #{issue['number']}: {err!r}", file=sys.stderr)  # full detail: lane log only
-                code, summary = status_mod.classify_error(err)
-                report.send(cfg.report_url, "error", f"#{issue['number']}: stopped ({code}): {summary}", cfg.repo)
-                with contextlib.suppress(Exception):
-                    gh.comment(issue["number"],
-                               f"headless-lane stopped without opening a pull request ({code}): {summary}"
-                               + "\n\nRemove the `" + cfg.claimed_label
-                               + "` label to let the lane try again.")
-                status_mod.finish_tick(
-                    cfg.workdir,
-                    outcome="stopped",
-                    issue_number=issue["number"],
-                    reason_code=code,
-                    reason_summary=summary,
-                )
-                return "stopped"
+                return _record_stopped_issue(cfg, gh, issue["number"], err)
     except Exception as err:
-        code, summary = status_mod.classify_error(err)
-        with contextlib.suppress(OSError):
-            status_mod.finish_tick(
-                cfg.workdir,
-                outcome="crashed",
-                issue_number=current_issue,
-                reason_code=code,
-                reason_summary=summary,
-            )
+        _record_crashed_tick(cfg, current_issue, err)
         raise
     finally:
         lock.close()
