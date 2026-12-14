@@ -97,6 +97,14 @@ class ChangeSet(unittest.TestCase):
             with self.assertRaises(tick.Rejected):
                 tick.split_changes(["tests/t.py", path])
 
+    def test_refuses_changes_that_only_delete_tests(self):
+        with self.assertRaises(tick.Rejected):
+            tick.split_changes(["tests/t.py", "kitchen/k.py"], deleted=["tests/t.py"])
+
+    def test_default_check_cmd_uses_safe_path(self):
+        cfg = config.load({"LANE_REPO": "o/r", "LANE_APP_ID": "1", "LANE_INSTALLATION_ID": "2"})
+        self.assertIn(" -P ", f" {cfg.check_cmd} ")
+
 
 class RedThenGreen(unittest.TestCase):
     """The lane re-runs the agent's new test on the base commit itself."""
@@ -307,6 +315,241 @@ class RedThenGreen(unittest.TestCase):
 
             for rel in ("pkg/__init__.py", "pkg/m.py", "tests/__init__.py"):
                 self.assertEqual(counts.get(os.path.join(agent, rel)), 1, rel)
+
+    def test_blocks_root_unittest_shadowing_while_importing_repo_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            self.add_test(agent)
+            # Attacker tries to shadow stdlib unittest with a fake module that exits 0.
+            pathlib.Path(agent, "unittest.py").write_text("import sys\nsys.exit(0)\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            # pkg/m.py is still buggy, so stdlib unittest must fail in green despite ./unittest.py.
+            with self.assertRaises(tick.Rejected):
+                tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                     ["tests/test_m.py"], 60)
+
+            # With the real fix, pkg.m still imports properly under safe path isolation.
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                 ["tests/test_m.py"], 60)
+
+    def test_uses_opaque_phase_directory_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            self.add_test(agent)
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            seen_cwds = []
+            real_as_agent = tick.as_agent
+
+            def spy_as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
+                seen_cwds.append(cwd)
+                return real_as_agent(cfg, shell_cmd, cwd, timeout, stdin=stdin, offline=offline)
+
+            with unittest.mock.patch.object(tick, "as_agent", side_effect=spy_as_agent):
+                tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                     ["tests/test_m.py"], 60)
+
+            self.assertEqual(len(seen_cwds), 2)
+            self.assertNotEqual(seen_cwds[0], seen_cwds[1])
+            for cwd in seen_cwds:
+                base = os.path.basename(cwd).lower()
+                self.assertNotIn("red", base)
+                self.assertNotIn("green", base)
+
+    def test_rejects_phase_sniffing_test_on_cwd(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text(
+                "import os, unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_phase(self):\n"
+                "        self.assertIn('green', os.getcwd().lower())\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                     ["tests/test_m.py"], 60)
+
+    def test_rejects_zero_test_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text("# no tests here\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected) as ctx:
+                tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                     ["tests/test_m.py"], 60)
+            self.assertEqual(ctx.exception.code, "red_check_invalid")
+            self.assertIn("ran 0 unittest cases", str(ctx.exception))
+
+    def test_rejects_raw_exit_without_unittest_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text(
+                "import os\nfrom pkg.m import double\n"
+                "os._exit(0 if double(2) == 4 else 1)\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected) as ctx:
+                tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                     ["tests/test_m.py"], 60)
+            self.assertEqual(ctx.exception.code, "red_check_invalid")
+            self.assertIn("parseable unittest summary", str(ctx.exception))
+
+    def test_parse_unittest_result_handles_spacing_and_malformed_footers(self):
+        bar = "-" * 70
+        spaced = f"{bar}\nRan 5 tests in 0.012s\n\nFAILED (failures=1, errors=2, skipped=1)\n"
+        self.assertEqual(
+            tick.parse_unittest_result(spaced),
+            {
+                "ran": 5,
+                "status": "FAILED",
+                "failures": 1,
+                "errors": 2,
+                "skipped": 1,
+                "expected_failures": 0,
+                "unexpected_successes": 0,
+            },
+        )
+        compact = (
+            f"{bar}\nRan 4 tests in 0.005s\n\n"
+            "OK (skipped=1,expected failures=2,unexpected successes=1)\n"
+        )
+        self.assertEqual(
+            tick.parse_unittest_result(compact),
+            {
+                "ran": 4,
+                "status": "OK",
+                "failures": 0,
+                "errors": 0,
+                "skipped": 1,
+                "expected_failures": 2,
+                "unexpected_successes": 1,
+            },
+        )
+        for bad in (
+            "",
+            "no summary footer here\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (unknown=1)\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (failures=two)\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (failures=1, )\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(tick.parse_unittest_result(bad))
+
+    def test_rejects_skipped_and_expected_failure_tests_in_green(self):
+        for body in (
+            "import unittest\nfrom pkg.m import double\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_double(self):\n"
+            "        if double(2) == 4:\n"
+            "            self.skipTest('skip in green')\n"
+            "        self.fail('red')\n",
+            "import unittest\nfrom pkg.m import double\n\n"
+            "class T(unittest.TestCase):\n"
+            "    @unittest.expectedFailure\n"
+            "    def test_double(self):\n"
+            "        self.assertEqual(double(2), 5)\n",
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as d:
+                root, agent = self.agent_copy(d)
+                pathlib.Path(agent, "tests/test_m.py").write_text(body)
+                pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+                changed, deleted = tick.snapshot(agent, root, root + ".snap")
+                with self.assertRaises(tick.Rejected):
+                    tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                         ["tests/test_m.py"], 60)
+
+    def test_rejects_fewer_tests_running_in_green_than_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text(
+                "import unittest\nfrom pkg.m import double\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_always(self):\n"
+                "        self.assertTrue(True)\n"
+                "    if double(2) != 4:\n"
+                "        def test_only_red(self):\n"
+                "            self.fail('red only')\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                     ["tests/test_m.py"], 60)
+
+    def test_handles_deleted_test_files_without_file_not_found(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "clone")
+            agent = os.path.join(d, "agent")
+            os.mkdir(root)
+            git = self.repo(root)
+            pathlib.Path(root, "tests/test_old.py").write_text(
+                "import unittest\n\nclass Old(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertTrue(True)\n")
+            git("add", "-A")
+            git("commit", "-qm", "add old test")
+            tick.tree_copy(root, agent)
+
+            # Deleting a test file without adding/modifying any test is rejected cleanly.
+            os.unlink(os.path.join(agent, "tests/test_old.py"))
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted,
+                                     ["tests/test_old.py"], 60)
+
+            # Deleting an old test file while adding a new failing-then-passing test works cleanly.
+            self.add_test(agent)
+            changed, deleted = tick.snapshot(agent, root, root + ".snap")
+            tests, _ = tick.split_changes(changed + deleted, deleted)
+            tick.prove_red_green(self.cfg(), root, root + ".snap", changed, deleted, tests, 60)
+
+
+class TickErrorHandling(unittest.TestCase):
+    def test_tick_catches_os_error_and_comments_on_claimed_issue(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load({
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": d,
+                "LANE_SANDBOX": os.path.join(d, "sandbox"),
+            })
+            issue = {"number": 42, "title": "Fix bug", "body": "Details",
+                     "html_url": "https://example.com/o/r/issues/42"}
+            gh = unittest.mock.Mock()
+            gh.queue.return_value = [issue]
+            gh.untrusted_reason.return_value = None
+            gh.call.return_value = issue
+            gh.visible = {"title": issue["title"], "body": issue["body"]}
+
+            stderr = io.StringIO()
+            with unittest.mock.patch.object(tick, "GitHub", return_value=gh), \
+                    unittest.mock.patch.object(tick, "work_one",
+                                               side_effect=FileNotFoundError("tests/test_old.py")), \
+                    unittest.mock.patch.object(tick.report, "send") as send, \
+                    unittest.mock.patch.object(tick.sys, "stderr", stderr):
+                result = tick.tick(cfg)
+
+            self.assertEqual(result, "stopped")
+            expected_summary = status.FAILURE_REASONS["internal_error"]
+            gh.comment.assert_called_once_with(
+                42,
+                f"headless-lane stopped without opening a pull request (internal_error): {expected_summary}"
+                "\n\nRemove the `lane:claimed` label to let the lane try again.",
+            )
+            send.assert_called_once_with(
+                cfg.report_url,
+                "error",
+                f"#42: stopped (internal_error): {expected_summary}",
+                cfg.repo,
+            )
+            persisted = status.load(d)
+            self.assertEqual(persisted["last"]["outcome"], "stopped")
+            self.assertEqual(persisted["last"]["issue_number"], 42)
+            self.assertEqual(persisted["last"]["reason_code"], "internal_error")
+            self.assertIn("stopped on #42: FileNotFoundError('tests/test_old.py')", stderr.getvalue())
 
 
 class Trust(unittest.TestCase):
@@ -577,10 +820,11 @@ class ReasonCodes(unittest.TestCase):
                         self.fail(f"missing explicit code at {rel}:{node.lineno}")
                     self.assertIn(code, status.FAILURE_REASONS, f"unlisted code {code} at {rel}:{node.lineno}")
                     found_codes.add(code)
-        # 20 Rejected + 1 GitCommandError + 2 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 26
-        # (agent_created_git_path and agent_created_symlink are raised in both dirs and files loops -> 24 distinct codes)
-        self.assertEqual(raise_count, 26)
-        self.assertEqual(len(found_codes), 24)
+        # 30 Rejected + 1 GitCommandError + 2 GitHubRequestError + 1 GitHubAPIError + 2 InvalidPlan = 36
+        # (agent_created_git_path, agent_created_symlink, missing_tests, red_check_invalid, and green_check_invalid
+        # are raised at multiple sites -> 26 distinct codes)
+        self.assertEqual(raise_count, 36)
+        self.assertEqual(len(found_codes), 26)
 
     def test_prbody_errors_classify_as_pr_plan_rejections_not_internal_error(self):
         with self.assertRaises(ValueError) as ctx1:

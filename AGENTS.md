@@ -15,7 +15,7 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 
 ## Checks and tests
 
-- Full test suite: `python3 -m unittest discover -s tests -t .`
+- Full test suite: `python3 -P -m unittest discover -s tests -t .`
 - Demo smoke check: `python3 -m kitchen 12 8`
 
 ## Lane guardrails and conventions
