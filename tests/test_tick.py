@@ -348,7 +348,9 @@ class TickOrchestrationTests(unittest.TestCase):
                     unittest.mock.patch.object(tick, "GitHub", return_value=gh),
                     unittest.mock.patch.object(tick, "work_one", side_effect=exc),
                     unittest.mock.patch.object(
-                        report, "send", side_effect=lambda *a, **kw: sent.append(a) or True
+                        report,
+                        "send",
+                        side_effect=lambda *a, _sent=sent, **kw: _sent.append(a) or True,
                     ),
                     unittest.mock.patch.object(tick.sys, "stderr", stderr),
                 ):
