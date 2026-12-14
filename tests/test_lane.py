@@ -255,6 +255,31 @@ class GitHubPooling(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertEqual([r[1] for r in created[0].requests], ["/redirect", "/gzipped"])
 
+    def test_evicts_connection_on_corrupt_gzip_body(self):
+        created = []
+
+        def factory(host, port, timeout=None, context=None):
+            idx = len(created)
+
+            def handler(conn, method, target, body, headers):
+                if target == "/bad-gzip":
+                    return _FakeResponse(200, b"not-valid-gzip", headers={"Content-Encoding": "gzip"})
+                return _FakeResponse(200, json.dumps({"conn": idx}).encode())
+
+            conn = _FakeHTTPSConnection(host, port, timeout=timeout, context=context, handler=handler)
+            created.append(conn)
+            return conn
+
+        gh = GitHub("https://api.example", "o/r", token="test-token")
+        with unittest.mock.patch("lane.github.urllib.request.getproxies", return_value={}), \
+                unittest.mock.patch("lane.github.http.client.HTTPSConnection", side_effect=factory):
+            self.assertEqual(gh.call("GET", "/ok"), {"conn": 0})
+            with self.assertRaises(gzip.BadGzipFile):
+                gh.call("GET", "/bad-gzip")
+            self.assertTrue(created[0].closed)
+            self.assertEqual(gh.call("GET", "/after"), {"conn": 1})
+        self.assertEqual(len(created), 2)
+
     def test_proxy_fallback_and_bypass(self):
         gh = GitHub("https://api.example", "o/r", token="test-token")
         with unittest.mock.patch(

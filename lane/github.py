@@ -18,11 +18,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 _TIMEOUT = 30
 _IDLE_TTL = 45.0
 _SAFE_RETRY_METHODS = frozenset({"GET", "HEAD"})
 _SSL_CONTEXT = ssl.create_default_context()
+# http.client.HTTPSConnection is not thread-safe; each thread owns a private
+# connection map via threading.local() and checks out a connection for each call.
 _POOL = threading.local()
 
 
@@ -75,12 +78,12 @@ def _make_https_connection(host: str, port: int, timeout: float) -> http.client.
 
 def _acquire_conn(host: str, port: int, timeout: float):
     key = (host.lower(), port)
-    entry = _pool_map().get(key)
+    entry = _pool_map().pop(key, None)
     if entry is not None:
         conn, last_used = entry
         if conn.sock is not None and (time.monotonic() - last_used) <= _IDLE_TTL:
             return conn, True
-        _evict_conn(key, conn)
+        _close_conn(conn)
     return _make_https_connection(host, port, timeout), False
 
 
@@ -124,12 +127,16 @@ def _pooled_https_request(
             if reused and can_retry_stale:
                 continue
             raise
+        if raw and _is_gzip_encoded(resp.getheader("Content-Encoding")):
+            try:
+                raw = gzip.decompress(raw)
+            except (OSError, EOFError, zlib.error):
+                _evict_conn(key, conn)
+                raise
         if _response_closes(resp):
             _evict_conn(key, conn)
         else:
             _pool_map()[key] = (conn, time.monotonic())
-        if raw and _is_gzip_encoded(resp.getheader("Content-Encoding")):
-            raw = gzip.decompress(raw)
         return resp.status, raw
     # Unreachable: loop either returns or raises on attempt 1 (reused=False).
     return 0, b""
