@@ -24,13 +24,16 @@ def _wait_for_idle(timeout: float = 5.0) -> bool:
 
 class ServerHandlers(unittest.TestCase):
     def setUp(self):
+        """Start an isolated loopback HTTP server with a temporary workdir."""
         self._tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmpdir.cleanup)
 
         self.workdir = os.path.join(self._tmpdir.name, "work")
         self.secret_path = os.path.join(self._tmpdir.name, "tick-secret")
         self.tick_header = "unit-test-header-value"
-        pathlib.Path(self.secret_path).write_text(self.tick_header + "\n", encoding="utf-8")
+        pathlib.Path(self.secret_path).write_text(
+            self.tick_header + "\n", encoding="utf-8"
+        )
 
         self.cfg = config.load(
             {
@@ -91,8 +94,14 @@ class ServerHandlers(unittest.TestCase):
                 self.assertEqual(body, {"error": "not found"})
 
     def test_post_tick_rejects_missing_or_invalid_secret(self):
+        """Reject POST /tick with missing, empty, or wrong X-Tick-Secret."""
         with unittest.mock.patch.object(server.tick_mod, "tick") as mock_tick:
-            for headers in ({}, {"X-Tick-Secret": ""}, {"X-Tick-Secret": "wrong-token"}):
+            bad_headers = (
+                {},
+                {"X-Tick-Secret": ""},
+                {"X-Tick-Secret": "wrong-token"},
+            )
+            for headers in bad_headers:
                 with self.subTest(headers=headers):
                     code, body = self._request("POST", "/tick", headers=headers)
                     self.assertEqual(code, 401)
@@ -100,6 +109,7 @@ class ServerHandlers(unittest.TestCase):
             mock_tick.assert_not_called()
 
     def test_post_tick_dispatches_in_background_and_records_result(self):
+        """Dispatch POST /tick in a background thread and record its result."""
         done = threading.Event()
 
         def fake_tick(cfg):
@@ -108,7 +118,9 @@ class ServerHandlers(unittest.TestCase):
             return "idle"
 
         with unittest.mock.patch.object(server.tick_mod, "tick", side_effect=fake_tick):
-            code, body = self._request("POST", "/tick", headers={"X-Tick-Secret": self.tick_header})
+            code, body = self._request(
+                "POST", "/tick", headers={"X-Tick-Secret": self.tick_header}
+            )
             self.assertEqual(code, 202)
             self.assertEqual(body, {"started": True})
             self.assertTrue(done.wait(timeout=5), "background tick did not execute")
@@ -117,6 +129,7 @@ class ServerHandlers(unittest.TestCase):
         self.assertEqual(server._last["result"], "idle")
 
     def test_concurrent_post_tick_returns_409_and_reports_busy(self):
+        """Return 409 on concurrent POST /tick while reporting busy status."""
         started = threading.Event()
         release = threading.Event()
 
@@ -125,7 +138,9 @@ class ServerHandlers(unittest.TestCase):
             release.wait(timeout=5)
             return "pr"
 
-        with unittest.mock.patch.object(server.tick_mod, "tick", side_effect=blocking_tick):
+        with unittest.mock.patch.object(
+            server.tick_mod, "tick", side_effect=blocking_tick
+        ):
             code1, body1 = self._request(
                 "POST", "/tick", headers={"X-Tick-Secret": self.tick_header}
             )
@@ -133,7 +148,8 @@ class ServerHandlers(unittest.TestCase):
             self.assertEqual(body1, {"started": True})
             self.assertTrue(started.wait(timeout=5), "first tick did not start")
 
-            # While busy, /healthz and /status reflect busy=True and a second POST /tick gets 409.
+            # While busy, /healthz and /status report busy=True and
+            # a second POST /tick gets 409.
             h_code, h_body = self._request("GET", "/healthz")
             self.assertEqual(h_code, 200)
             self.assertEqual(h_body, {"ok": True, "busy": True})
@@ -160,6 +176,7 @@ class ServerHandlers(unittest.TestCase):
         self.assertEqual(h_body, {"ok": True, "busy": False})
 
     def test_start_tick_isolates_crashes_and_allows_next_tick(self):
+        """Isolate a crashing tick so the server accepts subsequent ticks."""
         stderr = io.StringIO()
         with (
             unittest.mock.patch.object(
@@ -168,7 +185,9 @@ class ServerHandlers(unittest.TestCase):
             unittest.mock.patch.object(server.sys, "stderr", stderr),
         ):
             self.assertTrue(server.start_tick(self.cfg))
-            self.assertTrue(_wait_for_idle(timeout=5), "server lock was not released after crash")
+            self.assertTrue(
+                _wait_for_idle(timeout=5), "server lock was not released after crash"
+            )
 
         self.assertEqual(server._last["result"], "crashed: RuntimeError")
         self.assertIn("tick crashed: RuntimeError('simulated boom')", stderr.getvalue())
@@ -181,13 +200,116 @@ class ServerHandlers(unittest.TestCase):
             return "idle"
 
         with unittest.mock.patch.object(server.tick_mod, "tick", side_effect=ok_tick):
-            code, body = self._request("POST", "/tick", headers={"X-Tick-Secret": self.tick_header})
+            code, body = self._request(
+                "POST", "/tick", headers={"X-Tick-Secret": self.tick_header}
+            )
             self.assertEqual(code, 202)
             self.assertEqual(body, {"started": True})
             self.assertTrue(done.wait(timeout=5))
             self.assertTrue(_wait_for_idle(timeout=5))
 
         self.assertEqual(server._last["result"], "idle")
+
+
+class TickSecret(unittest.TestCase):
+    """Unit tests for lane.server.secret_ok verification."""
+
+    def test_constant_time_match_and_refusals(self):
+        """Verify secret_ok accepts matches and rejects bad or missing files."""
+        with tempfile.TemporaryDirectory() as d:
+            key_path = os.path.join(d, "tick-secret")
+            pathlib.Path(key_path).write_text("s3cret\n", encoding="utf-8")
+            self.assertTrue(server.secret_ok("s3cret", key_path))
+            self.assertFalse(server.secret_ok("wrong", key_path))
+            self.assertFalse(server.secret_ok("", key_path))
+            self.assertFalse(server.secret_ok("s3cret", key_path + ".missing"))
+
+
+class StatusEndpoint(unittest.TestCase):
+    """Unit tests for /status authentication and restart persistence."""
+
+    def _serve(self, cfg):
+        """Start a daemon loopback HTTP server for the given lane config."""
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(cfg))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, t
+
+    def _get(self, port, path, header_value=None):
+        """Send an HTTP GET request to the local server and decode JSON."""
+        headers = {"X-Tick-Secret": header_value} if header_value is not None else {}
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def test_status_auth_and_persistence_across_server_restarts(self):
+        """Verify /status auth, minimal /healthz, and persisted status on restart."""
+        with tempfile.TemporaryDirectory() as d:
+            key_path = os.path.join(d, "tick-secret")
+            tick_header = "top-secret-token"
+            pathlib.Path(key_path).write_text(tick_header + "\n", encoding="utf-8")
+            workdir = os.path.join(d, "work")
+            cfg = config.load(
+                {
+                    "LANE_REPO": "o/r",
+                    "LANE_APP_ID": "1",
+                    "LANE_INSTALLATION_ID": "2",
+                    "LANE_WORKDIR": workdir,
+                    "LANE_TICK_SECRET_PATH": key_path,
+                }
+            )
+            status.finish_tick(
+                workdir,
+                outcome="stopped",
+                issue_number=42,
+                reason_code="invalid_pr_plan",
+            )
+
+            # First server instance
+            srv1, t1 = self._serve(cfg)
+            try:
+                port1 = srv1.server_address[1]
+                code, body = self._get(port1, "/status")
+                self.assertEqual(code, 401)
+                self.assertNotIn("last", body)
+
+                code, _ = self._get(port1, "/status", header_value="wrong-secret")
+                self.assertEqual(code, 401)
+
+                code, body = self._get(port1, "/status", header_value=tick_header)
+                self.assertEqual(code, 200)
+                self.assertEqual(body["last"]["outcome"], "stopped")
+                self.assertEqual(body["last"]["issue_number"], 42)
+                self.assertEqual(body["last"]["reason_code"], "invalid_pr_plan")
+
+                # /healthz is unauthenticated and minimal: only ok and busy
+                code, health = self._get(port1, "/healthz")
+                self.assertEqual(code, 200)
+                self.assertEqual(set(health.keys()), {"ok", "busy"})
+                self.assertTrue(health["ok"])
+                self.assertFalse(health["busy"])
+            finally:
+                srv1.shutdown()
+                srv1.server_close()
+                t1.join(timeout=5)
+
+            # Simulated restart: fresh server reads persisted status from disk
+            srv2, t2 = self._serve(cfg)
+            try:
+                port2 = srv2.server_address[1]
+                code, body = self._get(port2, "/status", header_value=tick_header)
+                self.assertEqual(code, 200)
+                self.assertEqual(body["last"]["outcome"], "stopped")
+                self.assertEqual(body["last"]["issue_number"], 42)
+                self.assertEqual(body["last"]["reason_code"], "invalid_pr_plan")
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+                t2.join(timeout=5)
 
 
 if __name__ == "__main__":

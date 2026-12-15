@@ -1,19 +1,16 @@
 import ast
-import http.client
 import io
 import json
 import os
 import pathlib
 import subprocess
 import tempfile
-import threading
 import time
 import unittest
 import unittest.mock
 import urllib.error
-from http.server import ThreadingHTTPServer
 
-from lane import config, prbody, report, server, status, tick
+from lane import config, prbody, report, status, tick
 from lane.github import GitHub
 
 PLAN = {
@@ -672,93 +669,6 @@ class SpriteHold(unittest.TestCase):
             with tick.hold("test-hold"):
                 done = True
         self.assertTrue(done)
-
-
-class TickSecret(unittest.TestCase):
-    def test_constant_time_match_and_refusals(self):
-        with tempfile.NamedTemporaryFile("w", delete=False) as fh:
-            fh.write("s3cret\n")
-        try:
-            self.assertTrue(server.secret_ok("s3cret", fh.name))
-            self.assertFalse(server.secret_ok("wrong", fh.name))
-            self.assertFalse(server.secret_ok("", fh.name))
-            self.assertFalse(server.secret_ok("s3cret", fh.name + ".missing"))
-        finally:
-            os.unlink(fh.name)
-
-
-class StatusEndpoint(unittest.TestCase):
-    def _serve(self, cfg):
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(cfg))
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        return srv, t
-
-    def _get(self, port, path, secret=None):
-        headers = {"X-Tick-Secret": secret} if secret is not None else {}
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        try:
-            conn.request("GET", path, headers=headers)
-            resp = conn.getresponse()
-            return resp.status, json.loads(resp.read())
-        finally:
-            conn.close()
-
-    def test_status_auth_and_persistence_across_server_restarts(self):
-        with tempfile.TemporaryDirectory() as d:
-            secret_path = os.path.join(d, "tick-secret")
-            pathlib.Path(secret_path).write_text("top-secret-token\n")
-            workdir = os.path.join(d, "work")
-            cfg = config.load({
-                "LANE_REPO": "o/r",
-                "LANE_APP_ID": "1",
-                "LANE_INSTALLATION_ID": "2",
-                "LANE_WORKDIR": workdir,
-                "LANE_TICK_SECRET_PATH": secret_path,
-            })
-            status.finish_tick(workdir, outcome="stopped", issue_number=42, reason_code="invalid_pr_plan")
-
-            # First server instance
-            srv1, t1 = self._serve(cfg)
-            try:
-                port1 = srv1.server_address[1]
-                code, body = self._get(port1, "/status")
-                self.assertEqual(code, 401)
-                self.assertNotIn("last", body)
-
-                code, _ = self._get(port1, "/status", secret="wrong-secret")
-                self.assertEqual(code, 401)
-
-                code, body = self._get(port1, "/status", secret="top-secret-token")
-                self.assertEqual(code, 200)
-                self.assertEqual(body["last"]["outcome"], "stopped")
-                self.assertEqual(body["last"]["issue_number"], 42)
-                self.assertEqual(body["last"]["reason_code"], "invalid_pr_plan")
-
-                # /healthz is unauthenticated and minimal: only ok and busy
-                code, health = self._get(port1, "/healthz")
-                self.assertEqual(code, 200)
-                self.assertEqual(set(health.keys()), {"ok", "busy"})
-                self.assertTrue(health["ok"])
-                self.assertFalse(health["busy"])
-            finally:
-                srv1.shutdown()
-                srv1.server_close()
-                t1.join(timeout=5)
-
-            # Simulated restart: fresh server instance reads persisted status from disk
-            srv2, t2 = self._serve(cfg)
-            try:
-                port2 = srv2.server_address[1]
-                code, body = self._get(port2, "/status", secret="top-secret-token")
-                self.assertEqual(code, 200)
-                self.assertEqual(body["last"]["outcome"], "stopped")
-                self.assertEqual(body["last"]["issue_number"], 42)
-                self.assertEqual(body["last"]["reason_code"], "invalid_pr_plan")
-            finally:
-                srv2.shutdown()
-                srv2.server_close()
-                t2.join(timeout=5)
 
 
 _ALLOWED_RAISE_DEFAULTS = {
