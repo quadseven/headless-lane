@@ -178,32 +178,56 @@ class NoSecretsPublished(unittest.TestCase):
     """Tests ensuring tokens are blocked and report text is safely escaped."""
 
     def test_refuses_the_login_token_and_token_shapes(self):
-        """Reject login tokens in raw, base64, hex, and known key shapes."""
-        with tempfile.TemporaryDirectory() as d:
-            os.makedirs(os.path.join(d, ".claude"))
-            pathlib.Path(d, ".claude/.credentials.json").write_text(
-                '{"claudeAiOauth": {"accessToken": "opaque-token-value-123456789"}}'
+        """Reject login values, tick-secret file contents, and all known shapes."""
+        with tempfile.TemporaryDirectory() as fixture_dir:
+            os.makedirs(os.path.join(fixture_dir, ".claude"))
+            primary_value = "opaque-primary-value-123456789"
+            nested_value = "opaque-list-nested-value-987654"
+            entry = {
+                "claudeAiOauth": {"accessToken": primary_value},
+                "history": [nested_value],
+            }
+            pathlib.Path(fixture_dir, ".claude/.credentials.json").write_text(
+                json.dumps(entry), encoding="utf-8"
             )
+            marker_path = pathlib.Path(fixture_dir, "tick-marker")
+            marker_value = "tick-file-marker-abcdef0123456789"
+            marker_path.write_text(marker_value + "\n", encoding="utf-8")
+
             cfg = config.load(
                 {
                     "LANE_REPO": "o/r",
                     "LANE_APP_ID": "1",
                     "LANE_INSTALLATION_ID": "2",
-                    "LANE_LOGIN_TEMPLATE": d,
-                    "LANE_TICK_SECRET_PATH": os.path.join(d, "none"),
+                    "LANE_LOGIN_TEMPLATE": fixture_dir,
+                    "LANE_TICK_SECRET_PATH": str(marker_path),
                 }
             )
             tick.assert_no_secrets(cfg, [("a.py", b"x = 1")])
-            enc = base64.b64encode(b"x = opaque-token-value-123456789")
-            bad_payloads = (
-                b"t = 'opaque-token-value-123456789'",
-                b"k = 'sk-ant-abcdefghijkl'",
-                enc,
-                b"opaque-token-value-123456789".hex().encode(),
+
+            primary_bytes = primary_value.encode()
+            nested_bytes = nested_value.encode()
+            cases = (
+                ("raw_login.py", b"v = '" + primary_bytes + b"'"),
+                ("b64_login.py", base64.b64encode(b"x = " + primary_bytes)),
+                ("hex_login.py", primary_bytes.hex().encode()),
+                ("list_nested.py", b"n = '" + nested_bytes + b"'"),
+                ("tick_marker.py", b"m = '" + marker_value.encode() + b"'"),
+                ("anthropic_shape.py", b"k = 'sk-ant-abcdefghijkl'"),
+                ("github_pat_shape.py", b"g = 'ghp_1234567890abcdefghij'"),
+                ("github_oauth_shape.py", b"g = 'gho_1234567890abcdefghij'"),
+                ("github_u_shape.py", b"g = 'ghu_1234567890abcdefghij'"),
+                ("github_s_shape.py", b"g = 'ghs_1234567890abcdefghij'"),
+                ("github_r_shape.py", b"g = 'ghr_1234567890abcdefghij'"),
+                ("pem_shape.py", b"-----BEGIN RSA PRIVATE KEY-----\nMIIE..."),
+                ("pkcs8_shape.py", b"-----BEGIN PRIVATE KEY-----\nMIIE..."),
             )
-            for bad in bad_payloads:
-                with self.assertRaises(tick.Rejected):
-                    tick.assert_no_secrets(cfg, [("a.py", bad)])
+            for blob_name, bad_payload in cases:
+                with self.subTest(blob_name=blob_name):
+                    with self.assertRaises(tick.Rejected) as ctx:
+                        tick.assert_no_secrets(cfg, [(blob_name, bad_payload)])
+                    self.assertEqual(ctx.exception.code, "secret_detected")
+                    self.assertIn(blob_name, str(ctx.exception))
 
     def test_escape_leaves_plain_text_unchanged(self):
         """Leave plain report text untouched when escaping."""
