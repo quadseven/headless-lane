@@ -4,102 +4,58 @@ The App key never leaves the lane's persistent volume. Each tick mints a
 one-hour installation token, scoped by GitHub to the installed repository.
 """
 
-import atexit
 import base64
-import contextlib
-import gzip
 import http.client
 import json
-import ssl
 import subprocess
-import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
-import zlib
 
+from . import http_pool as _http_pool
+from .http_pool import (
+    _IDLE_TTL,
+    _POOL,
+    _SAFE_RETRY_METHODS,
+    _SSL_CONTEXT,
+    _TIMEOUT,
+    _close_conn,  # noqa: F401 - re-exported for backwards compatibility
+    _is_gzip_encoded,  # noqa: F401 - re-exported for backwards compatibility
+    _opener_request,
+    _response_closes,  # noqa: F401 - re-exported for backwards compatibility
+    _uses_https_proxy,
+)
 from .sanitize import HIDDEN  # noqa: F401 - re-exported for backwards compatibility
 from .sanitize import hidden_markup as _hidden_markup
 
-_TIMEOUT = 30
-_IDLE_TTL = 45.0
-_SAFE_RETRY_METHODS = frozenset({"GET", "HEAD"})
-_SSL_CONTEXT = ssl.create_default_context()
-# http.client.HTTPSConnection is not thread-safe; each thread owns a private
-# connection map via threading.local() and checks out a connection for each call.
-_POOL = threading.local()
-
 
 def _pool_map() -> dict:
-    conns = getattr(_POOL, "conns", None)
-    if conns is None:
-        conns = {}
-        _POOL.conns = conns
-    return conns
-
-
-def _close_conn(conn) -> None:
-    with contextlib.suppress(OSError, http.client.HTTPException):
-        conn.close()
+    return _http_pool._pool_map(pool=_POOL)
 
 
 def _evict_conn(key: tuple[str, int], conn=None) -> None:
-    pooled = _pool_map().pop(key, None)
-    if pooled is not None:
-        _close_conn(pooled[0])
-    if conn is not None and (pooled is None or pooled[0] is not conn):
-        _close_conn(conn)
+    _http_pool._evict_conn(key, conn, pool=_POOL)
 
 
 def _close_thread_pool() -> None:
-    conns = getattr(_POOL, "conns", None)
-    if not conns:
-        return
-    for conn, _ in list(conns.values()):
-        _close_conn(conn)
-    conns.clear()
+    _http_pool._close_thread_pool(pool=_POOL)
 
 
-atexit.register(_close_thread_pool)
-
-
-def _uses_https_proxy(parsed) -> bool:
-    proxies = urllib.request.getproxies()
-    if not (proxies.get("https") or proxies.get("all")):
-        return False
-    host = parsed.hostname or ""
-    if parsed.port is not None and urllib.request.proxy_bypass(f"{host}:{parsed.port}"):
-        return False
-    return not urllib.request.proxy_bypass(host)
-
-
-def _make_https_connection(host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
-    return http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CONTEXT)
+def _make_https_connection(
+    host: str, port: int, timeout: float
+) -> http.client.HTTPSConnection:
+    return _http_pool._make_https_connection(host, port, timeout, context=_SSL_CONTEXT)
 
 
 def _acquire_conn(host: str, port: int, timeout: float):
-    key = (host.lower(), port)
-    entry = _pool_map().pop(key, None)
-    if entry is not None:
-        conn, last_used = entry
-        if conn.sock is not None and (time.monotonic() - last_used) <= _IDLE_TTL:
-            return conn, True
-        _close_conn(conn)
-    return _make_https_connection(host, port, timeout), False
-
-
-def _response_closes(resp) -> bool:
-    if getattr(resp, "will_close", False):
-        return True
-    conn_hdr = resp.getheader("Connection") or ""
-    return "close" in {tok.strip().lower() for tok in conn_hdr.split(",")}
-
-
-def _is_gzip_encoded(content_encoding) -> bool:
-    if not content_encoding:
-        return False
-    return "gzip" in {tok.strip().lower() for tok in content_encoding.split(",")}
+    return _http_pool._acquire_conn(
+        host,
+        port,
+        timeout,
+        idle_ttl=_IDLE_TTL,
+        make_conn=_make_https_connection,
+        pool=_POOL,
+    )
 
 
 def _pooled_https_request(
@@ -107,59 +63,20 @@ def _pooled_https_request(
     parsed,
     headers: dict[str, str],
     data: bytes | None,
-    timeout: float = _TIMEOUT,
+    timeout: float | None = None,
 ) -> tuple[int, bytes]:
-    host = parsed.hostname
-    port = parsed.port or 443
-    key = (host.lower(), port)
-    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    req_headers = dict(headers)
-    req_headers["Connection"] = "keep-alive"
-    req_headers["Accept-Encoding"] = "gzip"
-    can_retry_stale = method.upper() in _SAFE_RETRY_METHODS
-
-    for _attempt in range(2):
-        conn, reused = _acquire_conn(host, port, timeout)
-        try:
-            conn.request(method, target, body=data, headers=req_headers)
-            resp = conn.getresponse()
-            raw = resp.read()
-        except (OSError, http.client.HTTPException):
-            _evict_conn(key, conn)
-            if reused and can_retry_stale:
-                continue
-            raise
-        if raw and _is_gzip_encoded(resp.getheader("Content-Encoding")):
-            try:
-                raw = gzip.decompress(raw)
-            except (OSError, EOFError, zlib.error):
-                _evict_conn(key, conn)
-                raise
-        if _response_closes(resp):
-            _evict_conn(key, conn)
-        else:
-            _pool_map()[key] = (conn, time.monotonic())
-        return resp.status, raw
-    # Unreachable: loop either returns or raises on attempt 1 (reused=False).
-    return 0, b""
-
-
-def _opener_request(
-    open_fn,
-    url: str,
-    method: str,
-    headers: dict[str, str],
-    data: bytes | None,
-    timeout: float = _TIMEOUT,
-) -> tuple[int, bytes]:
-    req = urllib.request.Request(url, data=data, method=method)  # noqa: S310 - https enforced by caller
-    for key, value in headers.items():
-        req.add_header(key, value)
-    try:
-        with open_fn(req, timeout=timeout) as resp:
-            return 200, resp.read()
-    except urllib.error.HTTPError as err:
-        return err.code, err.read()
+    return _http_pool._pooled_https_request(
+        method,
+        parsed,
+        headers,
+        data,
+        timeout=_TIMEOUT if timeout is None else timeout,
+        pool=_POOL,
+        idle_ttl=_IDLE_TTL,
+        safe_retry_methods=_SAFE_RETRY_METHODS,
+        acquire_conn=_acquire_conn,
+        evict_conn=_evict_conn,
+    )
 
 
 def _b64url(data: bytes) -> str:

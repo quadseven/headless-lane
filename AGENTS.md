@@ -8,7 +8,7 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 
 ## Repo layout
 
-- `lane/`: worker lane runtime and HTTP server (`lane/checks.py`, `lane/config.py`, `lane/errors.py`, `lane/github.py`, `lane/gitops.py`, `lane/prbody.py`, `lane/report.py`, `lane/sandbox.py`, `lane/sanitize.py`, `lane/server.py`, `lane/sprite.py`, `lane/status.py`, `lane/tick.py`).
+- `lane/`: worker lane runtime and HTTP server (`lane/checks.py`, `lane/config.py`, `lane/errors.py`, `lane/github.py`, `lane/gitops.py`, `lane/http_pool.py`, `lane/prbody.py`, `lane/report.py`, `lane/sandbox.py`, `lane/sanitize.py`, `lane/server.py`, `lane/sprite.py`, `lane/status.py`, `lane/tick.py`).
 - `deploy/`: host setup, GitHub App manifest, and issue seeding (`deploy/setup.sh`, `deploy/seed.py`, `deploy/app-manifest.json`).
 - `kitchen/`: small demo codebase used by starter issues.
 - `tests/`: `unittest` suite covering the lane runtime, `kitchen/`, and doc-sync regression checks.
