@@ -202,5 +202,22 @@ class BackwardsCompatReexportsTests(unittest.TestCase):
         )
 
 
+class SpriteHold(unittest.TestCase):
+    """Verify slow Sprite API responses never fail a tick."""
+
+    def test_a_slow_sprite_api_never_fails_the_tick(self):
+        """TimeoutExpired from the Sprite API is logged and never fails the tick."""
+        # The release call timed out after a finished ticket and the tick
+        # reported a crash; the hold is a courtesy, so it is only logged.
+        slow = subprocess.TimeoutExpired(["curl"], 30)
+        with (
+            mock.patch.object(tick.os.path, "exists", return_value=True),
+            mock.patch.object(tick.subprocess, "run", side_effect=slow),
+            tick.hold("test-hold"),
+        ):
+            done = True
+        self.assertTrue(done)
+
+
 if __name__ == "__main__":
     unittest.main()
