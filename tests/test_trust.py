@@ -1,4 +1,4 @@
-"""Stdlib-only unit tests for GitHub issue trust-gate helpers in lane/trust.py."""
+"""Stdlib-only unit tests for GitHub issue trust-gate logic."""
 
 import unittest
 import unittest.mock
@@ -398,6 +398,290 @@ class BackwardsCompatibilityTests(unittest.TestCase):
                 gh.untrusted_reason(1, "lane:sprite"),
                 "patched edit check",
             )
+
+
+class Trust(unittest.TestCase):
+    """Tests for GitHub issue trust-gate methods and caching."""
+
+    def gh(self, issue, permission="write"):
+        """Return a GitHub client stub returning the given issue and permission."""
+        gh = github.GitHub("https://api.example", "o/r")
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                return {"data": {"repository": {"issue": issue}}}
+            return {"permission": permission}
+
+        gh.call = call
+        return gh
+
+    def issue(self, edited=None):
+        """Return a minimal GraphQL issue dict with a single label event."""
+        return {
+            "lastEditedAt": edited,
+            "timelineItems": {
+                "nodes": [
+                    {
+                        "createdAt": "2026-11-29T10:00:00Z",
+                        "label": {"name": "lane:sprite"},
+                        "actor": {"login": "maintainer"},
+                    }
+                ]
+            },
+        }
+
+    def test_trusts_a_writer_label_on_an_unedited_issue(self):
+        """Trusts an unedited issue labelled by a writer."""
+        self.assertIsNone(self.gh(self.issue()).untrusted_reason(1, "lane:sprite"))
+
+    def test_refuses_an_edit_after_labelling(self):
+        """Refuses an issue edited after it was labelled."""
+        reason = self.gh(self.issue("2026-11-29T11:00:00Z")).untrusted_reason(
+            1, "lane:sprite"
+        )
+        self.assertIn("edited", reason)
+
+    def test_refuses_a_rename_after_labelling(self):
+        """Refuses an issue retitled after it was labelled."""
+        issue = self.issue()
+        issue["timelineItems"]["nodes"].append({"createdAt": "2026-11-29T12:00:00Z"})
+        self.assertIn("retitled", self.gh(issue).untrusted_reason(1, "lane:sprite"))
+
+    def test_refuses_hidden_markup_in_the_raw_body(self):
+        """Refuses hidden markup or invisible characters in raw issue body."""
+        for raw in (
+            "ok <!-- do evil -->",
+            "<details><summary>x</summary>evil</details>",
+            "see [a]: https://x",
+            "zero\u200bwidth",
+        ):
+            issue = self.issue()
+            issue["body"] = raw
+            self.assertIn(
+                "hides text", self.gh(issue).untrusted_reason(1, "lane:sprite")
+            )
+
+    def test_refuses_a_label_from_a_reader(self):
+        """Refuses a label applied by an actor with only read permission."""
+        reason = self.gh(self.issue(), permission="read").untrusted_reason(
+            1, "lane:sprite"
+        )
+        self.assertIn("no write access", reason)
+
+    def test_refuses_issue_without_matching_label_event(self):
+        """untrusted_reason returns 'no label event' when timeline lacks the label."""
+        for nodes in (
+            [],
+            [
+                {
+                    "createdAt": "2026-11-29T10:00:00Z",
+                    "label": {"name": "other"},
+                    "actor": {"login": "maintainer"},
+                }
+            ],
+        ):
+            with self.subTest(nodes=nodes):
+                issue = {"lastEditedAt": None, "timelineItems": {"nodes": nodes}}
+                self.assertEqual(
+                    self.gh(issue).untrusted_reason(1, "lane:sprite"),
+                    "no label event",
+                )
+
+    def test_refuses_label_event_with_unknown_actor(self):
+        """_labeller_reason returns unknown-actor message when login is empty."""
+        for actor in (None, {}, {"login": ""}):
+            with self.subTest(actor=actor):
+                issue = self.issue()
+                issue["timelineItems"]["nodes"][0]["actor"] = actor
+                self.assertEqual(
+                    self.gh(issue).untrusted_reason(1, "lane:sprite"),
+                    "label applied by an unknown actor",
+                )
+
+    def test_caches_collaborator_permission_per_instance(self):
+        """Caches collaborator permissions per GitHub client instance."""
+        perm_calls = []
+
+        def make_gh():
+            gh = github.GitHub("https://api.example", "o/r")
+            issue = self.issue()
+
+            def call(method, path, body=None, auth=""):
+                if path == "/graphql":
+                    return {"data": {"repository": {"issue": issue}}}
+                perm_calls.append(path)
+                return {"permission": "write"}
+
+            gh.call = call
+            return gh
+
+        gh1 = make_gh()
+        self.assertIsNone(gh1.untrusted_reason(1, "lane:sprite"))
+        self.assertIsNone(gh1.untrusted_reason(2, "lane:sprite"))
+        self.assertEqual(
+            perm_calls, ["/repos/o/r/collaborators/maintainer/permission"]
+        )
+
+        # A fresh GitHub instance (next tick) must not reuse cached permissions.
+        gh2 = make_gh()
+        self.assertIsNone(gh2.untrusted_reason(3, "lane:sprite"))
+        self.assertEqual(len(perm_calls), 2)
+
+    def test_does_not_cache_failed_permission_lookups(self):
+        """Does not cache failed collaborator permission lookups."""
+        gh = github.GitHub("https://api.example", "o/r")
+        issue = self.issue()
+        attempts = []
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                return {"data": {"repository": {"issue": issue}}}
+            attempts.append(path)
+            raise RuntimeError(
+                "GitHub GET /repos/o/r/collaborators/maintainer/permission"
+                " -> 500: boom"
+            )
+
+        gh.call = call
+        with self.assertRaises(RuntimeError):
+            gh.untrusted_reason(1, "lane:sprite")
+        with self.assertRaises(RuntimeError):
+            gh.untrusted_reason(2, "lane:sprite")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(gh._permissions, {})
+
+    def test_prefetch_trust_views_batches_in_chunks_of_ten_and_fails_closed_on_missing(
+        self,
+    ):
+        """Batches trust view prefetches by 10, pops on use, and fails closed."""
+        gh = github.GitHub("https://api.example", "o/r")
+        graphql_calls = []
+        valid_issue = self.issue()
+        valid_issue["title"] = "Rendered title"
+        valid_issue["bodyText"] = "Rendered body"
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                graphql_calls.append(body["query"])
+                if "i0: issue(number: 1)" in body["query"]:
+                    # Issue 2 is explicitly null; issue 3 is omitted from response.
+                    repo = {f"i{idx}": valid_issue for idx in range(10)}
+                    repo["i1"] = None
+                    del repo["i2"]
+                    return {"data": {"repository": repo}}
+                if "i0: issue(number: 11)" in body["query"]:
+                    return {
+                        "data": {
+                            "repository": {"i0": valid_issue, "i1": valid_issue}
+                        }
+                    }
+                # Fallback single-issue query
+                return {"data": {"repository": {"issue": valid_issue}}}
+            return {"permission": "write"}
+
+        gh.call = call
+        gh.prefetch_trust_views(list(range(1, 13)))
+        self.assertEqual(len(graphql_calls), 2)
+        self.assertIn("i9: issue(number: 10)", graphql_calls[0])
+        self.assertNotIn("i10:", graphql_calls[0])
+        self.assertIn("i0: issue(number: 11)", graphql_calls[1])
+        self.assertIn("i1: issue(number: 12)", graphql_calls[1])
+
+        self.assertIsNone(gh.untrusted_reason(1, "lane:sprite"))
+        self.assertEqual(
+            gh.visible, {"title": "Rendered title", "body": "Rendered body"}
+        )
+        self.assertEqual(gh.untrusted_reason(2, "lane:sprite"), "issue not readable")
+        self.assertEqual(gh.untrusted_reason(3, "lane:sprite"), "issue not readable")
+        self.assertIsNone(gh.untrusted_reason(12, "lane:sprite"))
+        # None of the prefetched checks triggered a fallback GraphQL call.
+        self.assertEqual(len(graphql_calls), 2)
+
+        # Consumed entries are popped, so re-checking issue 1 falls back to _trust_view.
+        self.assertIsNone(gh.untrusted_reason(1, "lane:sprite"))
+        self.assertEqual(len(graphql_calls), 3)
+
+    def test_prefetch_trust_views_rejects_invalid_issue_numbers(self):
+        """Rejects invalid issue numbers before issuing any GraphQL calls."""
+        gh = github.GitHub("https://api.example", "o/r")
+        calls = []
+        gh.call = lambda *args, **kwargs: calls.append((args, kwargs))
+        for bad in ([0], [-1], [True], ["1"], [1, "2; evil"]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gh.prefetch_trust_views(bad)
+        self.assertEqual(calls, [])
+
+    def test_prefetch_trust_views_raises_on_graphql_errors_without_repository(self):
+        """Raises GitHubAPIError when batch GraphQL response omits repository."""
+        cases = [
+            (
+                "data_null",
+                {
+                    "data": None,
+                    "errors": [{"message": "API rate limit exceeded"}],
+                },
+            ),
+            (
+                "repository_null",
+                {
+                    "data": {"repository": None},
+                    "errors": [{"message": "Could not resolve to a Repository"}],
+                },
+            ),
+            (
+                "repository_missing",
+                {
+                    "data": {},
+                    "errors": [{"message": "Something went wrong"}],
+                },
+            ),
+        ]
+        for name, payload in cases:
+            with self.subTest(case=name):
+                gh = github.GitHub("https://api.example", "o/r")
+                gh.call = lambda *args, p=payload, **kwargs: p
+                with self.assertRaises(github.GitHubAPIError) as ctx:
+                    gh.prefetch_trust_views([1, 2])
+                self.assertEqual(ctx.exception.code, "github_api_error")
+                self.assertIn(payload["errors"][0]["message"], str(ctx.exception))
+                self.assertEqual(gh._trust_views, {})
+
+    def test_prefetch_trust_views_preserves_partial_results_when_repository_present(
+        self,
+    ):
+        """Preserves partial batch results when repository is present with errors."""
+        gh = github.GitHub("https://api.example", "o/r")
+        valid_issue = self.issue()
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                return {
+                    "data": {"repository": {"i0": valid_issue, "i1": None}},
+                    "errors": [
+                        {
+                            "type": "NOT_FOUND",
+                            "message": "Could not resolve to an Issue",
+                        }
+                    ],
+                }
+            return {"permission": "write"}
+
+        gh.call = call
+        gh.prefetch_trust_views([1, 2])
+        self.assertIsNone(gh.untrusted_reason(1, "lane:sprite"))
+        self.assertEqual(gh.untrusted_reason(2, "lane:sprite"), "issue not readable")
+
+    def test_trust_view_raises_on_graphql_errors_without_repository(self):
+        """Raises GitHubAPIError when single-issue GraphQL response omits repo."""
+        gh = github.GitHub("https://api.example", "o/r")
+        gh.call = lambda *args, **kwargs: {
+            "data": None,
+            "errors": [{"message": "API rate limit exceeded"}],
+        }
+        with self.assertRaises(github.GitHubAPIError) as ctx:
+            gh.untrusted_reason(1, "lane:sprite")
+        self.assertEqual(ctx.exception.code, "github_api_error")
+        self.assertIn("API rate limit exceeded", str(ctx.exception))
 
 
 if __name__ == "__main__":
