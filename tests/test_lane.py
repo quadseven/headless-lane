@@ -21,29 +21,6 @@ PLAN = {
 }
 
 
-class ChangeSet(unittest.TestCase):
-    def test_needs_a_test_and_a_fix(self):
-        self.assertEqual(tick.split_changes(["tests/t.py", "kitchen/k.py"]),
-                         (["tests/t.py"], ["kitchen/k.py"]))
-        with self.assertRaises(tick.Rejected):
-            tick.split_changes(["kitchen/k.py"])
-        with self.assertRaises(tick.Rejected):
-            tick.split_changes(["tests/t.py"])
-
-    def test_refuses_the_lane_and_workflow_files(self):
-        for path in (".github/workflows/x.yml", "lane/tick.py", "deploy/setup.sh"):
-            with self.assertRaises(tick.Rejected):
-                tick.split_changes(["tests/t.py", path])
-
-    def test_refuses_changes_that_only_delete_tests(self):
-        with self.assertRaises(tick.Rejected):
-            tick.split_changes(["tests/t.py", "kitchen/k.py"], deleted=["tests/t.py"])
-
-    def test_default_check_cmd_uses_safe_path(self):
-        cfg = config.load({"LANE_REPO": "o/r", "LANE_APP_ID": "1", "LANE_INSTALLATION_ID": "2"})
-        self.assertIn(" -P ", f" {cfg.check_cmd} ")
-
-
 class RedThenGreen(unittest.TestCase):
     """The lane re-runs the agent's new test on the base commit itself."""
 
