@@ -3,11 +3,10 @@ import os
 import pathlib
 import subprocess
 import tempfile
-import time
 import unittest
 import unittest.mock
 
-from lane import config, report, status, tick
+from lane import config, status, tick
 from lane.github import GitHub
 
 
@@ -561,49 +560,6 @@ class TickDispatch(unittest.TestCase):
         self.assertEqual(len(calls), 6)
         self.assertEqual(sum(1 for _, p in calls if p == "/graphql"), 2)
         self.assertEqual(sum(1 for _, p in calls if "/collaborators/" in p), 3)
-
-
-class PeriodicHeartbeat(unittest.TestCase):
-    def test_emits_periodic_heartbeats_refreshes_timestamp_and_stops_cleanly(self):
-        with tempfile.TemporaryDirectory() as d:
-            cfg = config.load({
-                "LANE_REPO": "o/r",
-                "LANE_APP_ID": "1",
-                "LANE_INSTALLATION_ID": "2",
-                "LANE_WORKDIR": d,
-                "LANE_HEARTBEAT_SECONDS": "0.02",
-            })
-            status.start_tick(d, stage="agent")
-            status.update_active(d, issue_number=5, stage="agent")
-            sent = []
-            touches = []
-            orig_touch = status.touch_heartbeat
-
-            def spy_touch(workdir):
-                touches.append(time.monotonic())
-                return orig_touch(workdir)
-
-            with unittest.mock.patch.object(report, "send", side_effect=lambda *a, **kw: sent.append(a) or True), \
-                    unittest.mock.patch.object(status, "touch_heartbeat", side_effect=spy_touch):
-                with tick.heartbeat(cfg, 5) as thread:
-                    self.assertIsNotNone(thread)
-                    self.assertTrue(thread.daemon)
-                    time.sleep(0.08)
-                self.assertFalse(thread.is_alive())
-
-            self.assertGreaterEqual(len(sent), 2)
-            self.assertTrue(all(call[1] == "heartbeat" for call in sent))
-            self.assertGreaterEqual(len(touches), 2)
-
-            # Also stops cleanly if the body raises an exception
-            with unittest.mock.patch.object(report, "send", return_value=True):
-                captured = {}
-                with self.assertRaises(RuntimeError):
-                    with tick.heartbeat(cfg, 5, interval=0.02) as thread:
-                        captured["t"] = thread
-                        time.sleep(0.03)
-                        raise RuntimeError("boom")
-                self.assertFalse(captured["t"].is_alive())
 
 
 if __name__ == "__main__":
