@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 
 from . import http_pool as _http_pool
+from .errors import GitHubAPIError, GitHubRequestError
 from .http_pool import (
     _IDLE_TTL,
     _POOL,
@@ -27,6 +28,14 @@ from .http_pool import (
 )
 from .sanitize import HIDDEN  # noqa: F401 - re-exported for backwards compatibility
 from .sanitize import hidden_markup as _hidden_markup
+from .trust import (
+    TRUST_FIELDS as _TRUST_FIELDS,
+    build_batch_queries,
+    build_single_query,
+    edited_after as _edited_after,
+    evaluate_trust,
+    graphql_repository as _graphql_repository,
+)
 
 
 def _pool_map() -> dict:
@@ -94,22 +103,6 @@ def app_jwt(app_id: str, key_path: str, now=None) -> str:
         input=signing_input, capture_output=True, check=True,
     ).stdout
     return header + "." + claims + "." + _b64url(sig)
-
-
-class GitHubRequestError(ValueError):
-    """A GitHub call violated URL or path safety rules."""
-
-    def __init__(self, message: str, code: str):
-        super().__init__(message)
-        self.code = code
-
-
-class GitHubAPIError(RuntimeError):
-    """The GitHub API returned an HTTP error."""
-
-    def __init__(self, message: str, code: str = "github_api_error"):
-        super().__init__(message)
-        self.code = code
 
 
 class GitHub:
@@ -198,53 +191,41 @@ class GitHub:
             issue = self._trust_views.pop(number)
         else:
             issue = self._trust_view(number)
-        if not issue:
-            return "issue not readable"
-        nodes = [e for e in issue["timelineItems"]["nodes"] if e]
-        labelled = [e for e in nodes if (e.get("label") or {}).get("name") == label]
-        if not labelled:
-            return "no label event"
-        last = labelled[-1]
-        reason = _hidden_markup(issue.get("body") or "") or _edited_after(issue, nodes, last["createdAt"]) or self._labeller_reason(last)
+        reason, visible = evaluate_trust(
+            issue,
+            label,
+            self._labeller_reason,
+            hidden_markup=_hidden_markup,
+            edited_after_fn=_edited_after,
+        )
         if reason is None:
-            self.visible = {"title": issue.get("title", ""), "body": issue.get("bodyText", "")}
+            self.visible = visible
         return reason
 
     def prefetch_trust_views(self, numbers):
-        """Batch up to 10 validated issue trust views per GraphQL call into self._trust_views."""
-        validated = []
-        seen = set()
-        for n in numbers:
-            if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
-                raise GitHubRequestError(
-                    f"invalid issue number: {n!r}",
-                    code="invalid_issue_number",
-                )
-            if n not in seen:
-                seen.add(n)
-                validated.append(n)
-        if not validated:
+        """Batch up to 10 validated issue trust views per GraphQL call."""
+        batches = build_batch_queries(numbers, fields=_TRUST_FIELDS)
+        if not batches:
             return
         owner, name = self.repo.split("/")
-        for offset in range(0, len(validated), 10):
-            chunk = validated[offset:offset + 10]
-            aliases = [(f"i{idx}", num) for idx, num in enumerate(chunk)]
-            fields = " ".join(
-                f"{alias}: issue(number: {num}){{{_TRUST_FIELDS}}}"
-                for alias, num in aliases
+        for query, aliases in batches:
+            data = self.call(
+                "POST",
+                "/graphql",
+                body={"query": query, "variables": {"o": owner, "n": name}},
             )
-            q = f"query($o:String!,$n:String!){{repository(owner:$o,name:$n){{{fields}}}}}"
-            data = self.call("POST", "/graphql", body={"query": q, "variables": {
-                "o": owner, "n": name}})
             repo = _graphql_repository(data)
             for alias, num in aliases:
                 self._trust_views[num] = repo.get(alias)
 
     def _trust_view(self, number: int):
         owner, name = self.repo.split("/")
-        q = f"query($o:String!,$n:String!,$i:Int!){{repository(owner:$o,name:$n){{issue(number:$i){{{_TRUST_FIELDS}}}}}}}"
-        data = self.call("POST", "/graphql", body={"query": q, "variables": {
-            "o": owner, "n": name, "i": number}})
+        query = build_single_query(fields=_TRUST_FIELDS)
+        data = self.call(
+            "POST",
+            "/graphql",
+            body={"query": query, "variables": {"o": owner, "n": name, "i": number}},
+        )
         return _graphql_repository(data).get("issue")
 
     def _labeller_reason(self, event):
@@ -276,38 +257,6 @@ class GitHub:
 
     def app_slug(self, app_id: str, key_path: str) -> str:
         return self.call("GET", "/app", auth="Bearer " + app_jwt(app_id, key_path))["slug"]
-
-
-_TRUST_FIELDS = (
-    "lastEditedAt title body bodyText "
-    "timelineItems(itemTypes:[LABELED_EVENT,RENAMED_TITLE_EVENT],last:50){nodes{"
-    "... on LabeledEvent{createdAt label{name} actor{login}} "
-    "... on RenamedTitleEvent{createdAt}}}"
-)
-
-
-def _graphql_repository(data):
-    """Extract data.repository from a GraphQL response, surfacing errors when missing/null."""
-    payload = data if isinstance(data, dict) else {}
-    gql_data = payload.get("data")
-    repo = gql_data.get("repository") if isinstance(gql_data, dict) else None
-    if isinstance(repo, dict):
-        return repo
-    if payload.get("errors"):
-        raise GitHubAPIError(
-            f"GitHub POST /graphql -> errors: {str(payload['errors'])[:300]}",
-            code="github_api_error",
-        )
-    return {}
-
-
-def _edited_after(issue, nodes, labelled_at):
-    """Fail closed: an edit or rename at or after the label time voids it."""
-    if issue.get("lastEditedAt") and issue["lastEditedAt"] >= labelled_at:
-        return "edited after it was labelled"
-    if any("label" not in e and e.get("createdAt", "") >= labelled_at for e in nodes):
-        return "retitled after it was labelled"
-    return None
 
 
 def pick_unclaimed(issues, claimed_label: str):
