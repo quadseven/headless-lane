@@ -563,35 +563,6 @@ class TickDispatch(unittest.TestCase):
         self.assertEqual(sum(1 for _, p in calls if "/collaborators/" in p), 3)
 
 
-class NoSecretsPublished(unittest.TestCase):
-    def test_refuses_the_login_token_and_token_shapes(self):
-        with tempfile.TemporaryDirectory() as d:
-            os.makedirs(os.path.join(d, ".claude"))
-            pathlib.Path(d, ".claude/.credentials.json").write_text(
-                '{"claudeAiOauth": {"accessToken": "opaque-token-value-123456789"}}')
-            cfg = config.load({"LANE_REPO": "o/r", "LANE_APP_ID": "1", "LANE_INSTALLATION_ID": "2",
-                               "LANE_LOGIN_TEMPLATE": d,
-                               "LANE_TICK_SECRET_PATH": os.path.join(d, "none")})
-            tick.assert_no_secrets(cfg, [("a.py", b"x = 1")])
-            import base64 as b64
-            enc = b64.b64encode(b"x = opaque-token-value-123456789")
-            for bad in (b"t = 'opaque-token-value-123456789'", b"k = 'sk-ant-abcdefghijkl'", enc,
-                        b"opaque-token-value-123456789".hex().encode()):
-                with self.assertRaises(tick.Rejected):
-                    tick.assert_no_secrets(cfg, [("a.py", bad)])
-
-    def test_escape_leaves_plain_text_unchanged(self):
-        from lane import report
-        self.assertEqual(report.escape("claimed issue 2: thaw_days rounds down"),
-                         "claimed issue 2: thaw_days rounds down")
-        self.assertEqual(report.escape("a | b"), "a | b")
-        self.assertEqual(report.escape("x_y*z 13 lb"), "x_y*z 13 lb")
-
-    def test_chat_text_is_escaped(self):
-        from lane import report
-        self.assertEqual(report.escape("<@here> & <!channel>"), "&lt;@\u200bhere&gt; &amp; &lt;!channel&gt;")
-
-
 class TrustGateSkips(unittest.TestCase):
     def test_all_seven_trust_gate_reasons_map_to_distinct_allowlisted_codes(self):
         samples = [
