@@ -255,7 +255,9 @@ class ReadNofollowAndSnapshotTests(unittest.TestCase):
             )
             self.assertFalse(os.path.exists(os.path.join(snap, "stale.txt")))
             self.assertEqual(stat.S_IMODE(os.stat(agent).st_mode), tree._SNAP_DIR_MODE)
-            self.assertEqual(stat.S_IMODE(os.stat(snap).st_mode), tree._SNAP_DIR_MODE)
+            snap_mode = stat.S_IMODE(os.stat(snap).st_mode)
+            self.assertEqual(snap_mode, tree._SNAP_DIR_MODE)
+            self.assertEqual(snap_mode & 0o077, 0)
             self.assertEqual(
                 chown_calls,
                 [(["chown", "-R", "-h", "0:0", agent], {"check": True})],
@@ -304,6 +306,32 @@ class ReadNofollowAndSnapshotTests(unittest.TestCase):
                     snap,
                     diff_fn=lambda a, w: (["../outside.py"], []),
                 )
+            self.assertEqual(ctx.exception.code, "path_outside_agent_copy")
+
+    def test_snapshot_rejects_realpath_outside_agent_dir_after_diff(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            agent = os.path.join(d, "agent")
+            snap = os.path.join(d, "snap")
+            outside = os.path.join(d, "outside.py")
+            _init_repo(work, {"pkg/a.py": "a = 1\n"})
+            tree.tree_copy(work, agent)
+            pathlib.Path(agent, "pkg/a.py").write_text("a = 2\n", encoding="utf-8")
+
+            real_realpath = os.path.realpath
+
+            def fake_realpath(path):
+                if str(path).endswith("pkg/a.py"):
+                    return outside
+                return real_realpath(path)
+
+            with (
+                mock.patch.object(
+                    tree.os.path, "realpath", side_effect=fake_realpath
+                ),
+                self.assertRaises(Rejected) as ctx,
+            ):
+                tree.snapshot(agent, work, snap)
             self.assertEqual(ctx.exception.code, "path_outside_agent_copy")
 
     def test_snapshot_rejects_symlink_via_read_nofollow(self):
@@ -376,10 +404,17 @@ class InsideAndSyncTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(dst, "pkg/old.py")))
 
             pathlib.Path(src, "pkg/sub/new.py").write_bytes(b"updated\n")
-            tree.sync_back(src, dst, ["pkg/sub/new.py"], [])
+            pathlib.Path(dst, "pkg/drop_on_sync.py").write_bytes(b"bye\n")
+            tree.sync_back(
+                src,
+                dst,
+                ["pkg/sub/new.py"],
+                ["pkg/drop_on_sync.py", "pkg/absent.py"],
+            )
             self.assertEqual(
                 pathlib.Path(dst, "pkg/sub/new.py").read_bytes(), b"updated\n"
             )
+            self.assertFalse(os.path.exists(os.path.join(dst, "pkg/drop_on_sync.py")))
 
     def test_apply_changes_rejects_symlink_in_src_or_dst(self):
         with tempfile.TemporaryDirectory() as d:
