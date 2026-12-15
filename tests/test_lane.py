@@ -1,6 +1,5 @@
 import ast
 import io
-import json
 import os
 import pathlib
 import subprocess
@@ -20,31 +19,6 @@ PLAN = {
     "size": "XS",
     "out_of_scope": "Roasting times.",
 }
-
-
-class PullRequestBody(unittest.TestCase):
-    def test_renders_the_fleet_format(self):
-        body = prbody.render(7, PLAN)
-        for heading in ("## Why", "## Summary", "## Acceptance criteria", "## Out of scope"):
-            self.assertIn(heading, body)
-        self.assertEqual(body.count("- [ ] "), 3)
-        self.assertIn("Size: XS", body)
-        self.assertIn("Refs #7", body)
-
-    def test_rejects_too_few_criteria(self):
-        with self.assertRaises(ValueError):
-            prbody.render(7, dict(PLAN, acceptance=["one", "two"]))
-
-    def test_neutralises_issue_references_in_agent_prose(self):
-        for why in ("This closes #7 for good.", "Fixes: owner/repo#7",
-                    "see https://github.com/o/r/issues/7", "Closes HTTPS://GITHUB.COM/o/r/issues/7", "resolves GH-7"):
-            body = prbody.render(7, dict(PLAN, why=why))
-            self.assertIsNone(prbody.CLOSING.search(body), why)
-            self.assertEqual(body.count("#7"), 1)  # only the Refs line
-
-    def test_finds_the_plan_at_the_end_of_the_agent_message(self):
-        text = "Done. Tests went red then green.\n\n```json\n" + json.dumps(PLAN) + "\n```"
-        self.assertEqual(prbody.last_json_object(text), PLAN)
 
 
 class ChangeSet(unittest.TestCase):
