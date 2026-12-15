@@ -97,6 +97,23 @@ class QueryBuilderTests(unittest.TestCase):
             "{i0: issue(number: 5){title} i1: issue(number: 9){title}}}",
         )
 
+    def test_build_batch_query_rejects_invalid_issue_numbers(self):
+        """build_batch_query validates chunk items directly against injection."""
+        bad_chunks = (
+            ["1){title} x: viewer{login"],
+            [True],
+            [0],
+            [-1],
+            [5, "9){title}"],
+        )
+        for bad in bad_chunks:
+            with (
+                self.subTest(bad=bad),
+                self.assertRaises(errors.GitHubRequestError) as ctx,
+            ):
+                trust.build_batch_query(bad)
+            self.assertEqual(ctx.exception.code, "invalid_issue_number")
+
     def test_build_batch_queries_chunks_in_groups_of_ten_and_deduplicates(self):
         """build_batch_queries validates, deduplicates, and splits by BATCH_SIZE."""
         self.assertEqual(trust.build_batch_queries([]), [])

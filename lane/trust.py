@@ -1,8 +1,9 @@
 """GitHub issue trust-gate GraphQL query construction, parsing, and evaluation.
 
-Stdlib-only helpers extracted from ``lane.github`` so trust-gate query
-building, response validation, and edit/retitle/label evaluation can be tested
-and maintained independently of HTTP transport and App authentication.
+Helpers with no third-party or transport imports extracted from ``lane.github``
+so trust-gate query building, response validation, and edit/retitle/label
+evaluation can be tested and maintained independently of HTTP transport and App
+authentication.
 """
 
 from .errors import GitHubAPIError, GitHubRequestError
@@ -48,7 +49,8 @@ def build_batch_query(
     fields: str = TRUST_FIELDS,
 ) -> tuple[str, list[tuple[str, int]]]:
     """Build an aliased GraphQL query and (alias, number) pairs for one chunk."""
-    aliases = [(f"i{idx}", num) for idx, num in enumerate(chunk)]
+    validated = validate_issue_numbers(chunk)
+    aliases = [(f"i{idx}", num) for idx, num in enumerate(validated)]
     selection = " ".join(
         f"{alias}: issue(number: {num}){{{fields}}}" for alias, num in aliases
     )
