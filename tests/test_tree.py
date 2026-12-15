@@ -221,6 +221,7 @@ class ReadNofollowAndSnapshotTests(unittest.TestCase):
                 tree._read_nofollow(str(link))
 
     def test_snapshot_stages_changes_sets_permissions_and_chowns_when_root(self):
+        """Verify snapshot stages changes, restricts permissions, and chowns as root."""
         with tempfile.TemporaryDirectory() as d:
             work = os.path.join(d, "work")
             agent = os.path.join(d, "agent")
@@ -309,6 +310,7 @@ class ReadNofollowAndSnapshotTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "path_outside_agent_copy")
 
     def test_snapshot_rejects_realpath_outside_agent_dir_after_diff(self):
+        """Verify snapshot rejects a post-diff realpath outside the agent directory."""
         with tempfile.TemporaryDirectory() as d:
             work = os.path.join(d, "work")
             agent = os.path.join(d, "agent")
@@ -387,6 +389,7 @@ class InsideAndSyncTests(unittest.TestCase):
             self.assertEqual(dir_esc.exception.code, "path_escapes_tree")
 
     def test_apply_changes_and_sync_back_write_and_delete_safely(self):
+        """Verify apply_changes and sync_back write updates and delete safely."""
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "src")
             dst = os.path.join(d, "dst")
