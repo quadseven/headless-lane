@@ -1,9 +1,10 @@
 """Stdlib-only unit tests for GitHub issue trust-gate logic."""
 
+import tempfile
 import unittest
 import unittest.mock
 
-from lane import errors, github, trust
+from lane import config, errors, github, report, status, tick, trust
 
 
 def _sample_issue(
@@ -682,6 +683,110 @@ class Trust(unittest.TestCase):
             gh.untrusted_reason(1, "lane:sprite")
         self.assertEqual(ctx.exception.code, "github_api_error")
         self.assertIn("API rate limit exceeded", str(ctx.exception))
+
+
+class TrustGateSkips(unittest.TestCase):
+    """Tests for trust-gate skip classification, deduplication, and idle ticks."""
+
+    def test_all_seven_trust_gate_reasons_map_to_distinct_allowlisted_codes(self):
+        """Maps all seven trust-gate rejection reasons to distinct skip codes."""
+        samples = [
+            "issue not readable",
+            "no label event",
+            "label applied by an unknown actor",
+            "labelled by outsider, who has no write access",
+            "body hides text (comments, collapsed blocks or invisible characters)",
+            "edited after it was labelled",
+            "retitled after it was labelled",
+        ]
+        codes = set()
+        for raw in samples:
+            code, summary = status.classify_skip(raw)
+            self.assertIn(code, status.SKIP_REASONS)
+            self.assertNotEqual(code, "untrusted_issue")
+            self.assertNotIn("outsider", summary)
+            codes.add(code)
+        self.assertEqual(len(codes), 7)
+
+    def test_skip_alerts_deduplicate_across_ticks_and_reemit_when_reason_changes(self):
+        """Deduplicates repeated skip alerts and re-emits when the reason changes."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load(
+                {
+                    "LANE_REPO": "o/r",
+                    "LANE_APP_ID": "1",
+                    "LANE_INSTALLATION_ID": "2",
+                    "LANE_WORKDIR": d,
+                }
+            )
+            issue = {
+                "number": 9,
+                "title": "Untrusted",
+                "html_url": "https://example.com/9",
+            }
+            fake_gh = unittest.mock.Mock()
+            fake_gh.queue.return_value = [issue]
+            fake_gh.untrusted_reason.side_effect = [
+                "edited after it was labelled",
+                "edited after it was labelled",
+                "retitled after it was labelled",
+            ]
+            sent = []
+            with (
+                unittest.mock.patch.object(tick, "GitHub", return_value=fake_gh),
+                unittest.mock.patch.object(
+                    report,
+                    "send",
+                    side_effect=lambda *a, **kw: sent.append(a) or True,
+                ),
+            ):
+                self.assertEqual(tick.tick(cfg), "idle")
+                self.assertEqual(tick.tick(cfg), "idle")
+                self.assertEqual(tick.tick(cfg), "idle")
+
+            # Tick 1 emits edited_after_label; tick 2 deduplicates;
+            # tick 3 emits retitled_after_label.
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[0][1], "skip")
+            self.assertIn("edited_after_label", sent[0][2])
+            self.assertEqual(sent[1][1], "skip")
+            self.assertIn("retitled_after_label", sent[1][2])
+
+            persisted = status.load(d)
+            self.assertEqual(
+                persisted["reported_skips"]["9"]["reason_code"],
+                "retitled_after_label",
+            )
+            self.assertEqual(persisted["last"]["outcome"], "idle")
+            self.assertEqual(persisted["last"]["reason_code"], "retitled_after_label")
+
+    def test_empty_queue_does_not_emit_idle_chat_message(self):
+        """Idle tick with an empty queue emits no chat alert or skip reason."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.load(
+                {
+                    "LANE_REPO": "o/r",
+                    "LANE_APP_ID": "1",
+                    "LANE_INSTALLATION_ID": "2",
+                    "LANE_WORKDIR": d,
+                }
+            )
+            fake_gh = unittest.mock.Mock()
+            fake_gh.queue.return_value = []
+            sent = []
+            with (
+                unittest.mock.patch.object(tick, "GitHub", return_value=fake_gh),
+                unittest.mock.patch.object(
+                    report,
+                    "send",
+                    side_effect=lambda *a, **kw: sent.append(a) or True,
+                ),
+            ):
+                self.assertEqual(tick.tick(cfg), "idle")
+            self.assertEqual(sent, [])
+            persisted = status.load(d)
+            self.assertEqual(persisted["last"]["outcome"], "idle")
+            self.assertIsNone(persisted["last"]["reason_code"])
 
 
 if __name__ == "__main__":
