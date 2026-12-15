@@ -16,18 +16,32 @@ VALID_PLAN = {
     "out_of_scope": "Other modules under lane/.",
 }
 
+PLAN = {
+    "why": "A 13 lb turkey needs 4 days, not 3.",
+    "summary": ["thaw_days rounds up"],
+    "acceptance": ["13 lb gives 4", "12 lb still gives 3", "checks pass"],
+    "size": "XS",
+    "out_of_scope": "Roasting times.",
+}
+
 
 class LastJsonObjectTests(unittest.TestCase):
+    """Tests for extracting the final JSON object from agent output."""
+
     def test_flat_plan_object(self):
         text = json.dumps(VALID_PLAN)
         self.assertEqual(prbody.last_json_object(text), VALID_PLAN)
 
     def test_plan_with_only_why_or_only_summary(self):
+        """Accept plan objects containing only why or only summary."""
         only_why = {"why": "Needed for clarity", "meta": {"nested": True}}
         self.assertEqual(prbody.last_json_object(json.dumps(only_why)), only_why)
 
         only_summary = {"summary": ["Did the thing"], "meta": {"nested": True}}
-        self.assertEqual(prbody.last_json_object(json.dumps(only_summary)), only_summary)
+        self.assertEqual(
+            prbody.last_json_object(json.dumps(only_summary)),
+            only_summary,
+        )
 
     def test_plan_with_nested_dicts_returns_outer_plan(self):
         nested_plan = {
@@ -81,6 +95,7 @@ class LastJsonObjectTests(unittest.TestCase):
                 self.assertIsNone(prbody.last_json_object(text))
 
     def test_decodes_each_opening_brace_in_a_single_pass(self):
+        """Ensure JSON decoding visits each opening brace once."""
         nested_plan = {
             "why": "Single pass",
             "summary": ["Avoid rescanning"],
@@ -93,11 +108,14 @@ class LastJsonObjectTests(unittest.TestCase):
         call_count = 0
 
         def counting_raw_decode(self, s, idx=0):
+            """Count raw_decode invocations while delegating to stdlib."""
             nonlocal call_count
             call_count += 1
             return orig_raw_decode(self, s, idx)
 
-        with unittest.mock.patch.object(json.JSONDecoder, "raw_decode", counting_raw_decode):
+        with unittest.mock.patch.object(
+            json.JSONDecoder, "raw_decode", counting_raw_decode
+        ):
             result = prbody.last_json_object(text)
 
         self.assertEqual(result, nested_plan)
@@ -105,10 +123,19 @@ class LastJsonObjectTests(unittest.TestCase):
 
 
 class NeutralTests(unittest.TestCase):
+    """Tests for neutralising issue and pull request references."""
+
     def test_strips_github_issue_and_pull_urls(self):
+        """Strip GitHub issue and pull request URLs regardless of case."""
         cases = (
-            ("see https://github.com/o/r/issues/12 for context", "see (link removed) for context"),
-            ("see http://github.com/o/r/pull/34#discussion_r1 now", "see (link removed) now"),
+            (
+                "see https://github.com/o/r/issues/12 for context",
+                "see (link removed) for context",
+            ),
+            (
+                "see http://github.com/o/r/pull/34#discussion_r1 now",
+                "see (link removed) now",
+            ),
             ("HTTPS://GITHUB.COM/org/repo/ISSUES/99", "(link removed)"),
         )
         for raw, expected in cases:
@@ -116,7 +143,11 @@ class NeutralTests(unittest.TestCase):
                 self.assertEqual(prbody.neutral(raw), expected)
 
     def test_rewrites_gh_shorthand(self):
-        self.assertEqual(prbody.neutral("tracks GH-42 and gh-7"), "tracks issue 42 and issue 7")
+        """Rewrite GH-N shorthand into neutral issue text."""
+        self.assertEqual(
+            prbody.neutral("tracks GH-42 and gh-7"),
+            "tracks issue 42 and issue 7",
+        )
 
     def test_rewrites_hash_and_owner_repo_references(self):
         cases = (
@@ -130,10 +161,16 @@ class NeutralTests(unittest.TestCase):
 
 
 class RenderTests(unittest.TestCase):
+    """Tests for validating and rendering pull request plan bodies."""
+
     def test_renders_valid_plan(self):
+        """Render a valid plan with all required fleet sections."""
         body = prbody.render(42, VALID_PLAN)
         self.assertIn("## Why\n\nKeep brace scanning to a single pass.", body)
-        self.assertIn("## Summary\n\n- Collapse duplicate JSON decode loop into one pass.", body)
+        self.assertIn(
+            "## Summary\n\n- Collapse duplicate JSON decode loop into one pass.",
+            body,
+        )
         self.assertIn("## Acceptance criteria", body)
         self.assertEqual(body.count("- [ ] "), 3)
         self.assertIn("Size: S", body)
@@ -141,12 +178,21 @@ class RenderTests(unittest.TestCase):
         self.assertIn("Refs #42", body)
 
     def test_missing_or_invalid_fields_raise_invalid_pr_plan(self):
+        """Reject missing or invalid plan fields with invalid_pr_plan."""
         bad_cases = (
             ("missing why", dict(VALID_PLAN, why="   "), "no why"),
             ("empty summary", dict(VALID_PLAN, summary=["", "  "]), "no summary"),
-            ("too few acceptance", dict(VALID_PLAN, acceptance=["one", "two"]), "fewer than 3 acceptance criteria"),
+            (
+                "too few acceptance",
+                dict(VALID_PLAN, acceptance=["one", "two"]),
+                "fewer than 3 acceptance criteria",
+            ),
             ("invalid size", dict(VALID_PLAN, size="XL"), "size not one of XS/S/M/L"),
-            ("missing out_of_scope", dict(VALID_PLAN, out_of_scope=""), "no out of scope"),
+            (
+                "missing out_of_scope",
+                dict(VALID_PLAN, out_of_scope=""),
+                "no out of scope",
+            ),
         )
         for label, plan, expected_msg in bad_cases:
             with self.subTest(label=label):
@@ -161,6 +207,51 @@ class RenderTests(unittest.TestCase):
             prbody.render(42, plan_with_closing_url)
         self.assertEqual(ctx.exception.code, "pr_plan_closing_keyword")
         self.assertIn("closing keyword", str(ctx.exception))
+
+
+class PullRequestBody(unittest.TestCase):
+    """End-to-end tests for fleet PR body formatting and plan extraction."""
+
+    def test_renders_the_fleet_format(self):
+        """Render fleet headings, checkboxes, size, and Refs line."""
+        body = prbody.render(7, PLAN)
+        for heading in (
+            "## Why",
+            "## Summary",
+            "## Acceptance criteria",
+            "## Out of scope",
+        ):
+            self.assertIn(heading, body)
+        self.assertEqual(body.count("- [ ] "), 3)
+        self.assertIn("Size: XS", body)
+        self.assertIn("Refs #7", body)
+
+    def test_rejects_too_few_criteria(self):
+        """Raise ValueError when fewer than three acceptance criteria are given."""
+        with self.assertRaises(ValueError):
+            prbody.render(7, dict(PLAN, acceptance=["one", "two"]))
+
+    def test_neutralises_issue_references_in_agent_prose(self):
+        """Neutralise closing keywords and issue references in agent prose."""
+        for why in (
+            "This closes #7 for good.",
+            "Fixes: owner/repo#7",
+            "see https://github.com/o/r/issues/7",
+            "Closes HTTPS://GITHUB.COM/o/r/issues/7",
+            "resolves GH-7",
+        ):
+            body = prbody.render(7, dict(PLAN, why=why))
+            self.assertIsNone(prbody.CLOSING.search(body), why)
+            self.assertEqual(body.count("#7"), 1)  # only the Refs line
+
+    def test_finds_the_plan_at_the_end_of_the_agent_message(self):
+        """Extract the fenced JSON plan block from the end of agent output."""
+        text = (
+            "Done. Tests went red then green.\n\n```json\n"
+            + json.dumps(PLAN)
+            + "\n```"
+        )
+        self.assertEqual(prbody.last_json_object(text), PLAN)
 
 
 if __name__ == "__main__":
