@@ -5,7 +5,7 @@ import types
 import unittest
 import unittest.mock
 
-from lane import checks, errors, tick
+from lane import checks, config, errors, tick
 
 
 def _proc(
@@ -88,6 +88,41 @@ class SplitChangesTests(unittest.TestCase):
         with self.assertRaises(errors.Rejected) as ctx:
             checks.split_changes(["tests/test_a.py"])
         self.assertEqual(ctx.exception.code, "only_tests_changed")
+
+
+class ChangeSet(unittest.TestCase):
+    """Verify change-set rules via lane.tick re-exports and default check command."""
+
+    def test_needs_a_test_and_a_fix(self):
+        """Require at least one test file and one non-test file."""
+        self.assertEqual(
+            tick.split_changes(["tests/t.py", "kitchen/k.py"]),
+            (["tests/t.py"], ["kitchen/k.py"]),
+        )
+        with self.assertRaises(tick.Rejected):
+            tick.split_changes(["kitchen/k.py"])
+        with self.assertRaises(tick.Rejected):
+            tick.split_changes(["tests/t.py"])
+
+    def test_refuses_the_lane_and_workflow_files(self):
+        """Reject edits to forbidden workflow, lane, or deploy paths."""
+        for path in (".github/workflows/x.yml", "lane/tick.py", "deploy/setup.sh"):
+            with self.assertRaises(tick.Rejected):
+                tick.split_changes(["tests/t.py", path])
+
+    def test_refuses_changes_that_only_delete_tests(self):
+        """Reject change sets whose only test edits are deletions."""
+        with self.assertRaises(tick.Rejected):
+            tick.split_changes(
+                ["tests/t.py", "kitchen/k.py"], deleted=["tests/t.py"]
+            )
+
+    def test_default_check_cmd_uses_safe_path(self):
+        """Ensure the default check command enables Python safe path mode (-P)."""
+        cfg = config.load(
+            {"LANE_REPO": "o/r", "LANE_APP_ID": "1", "LANE_INSTALLATION_ID": "2"}
+        )
+        self.assertIn(" -P ", f" {cfg.check_cmd} ")
 
 
 class ParseUnittestResultTests(unittest.TestCase):
