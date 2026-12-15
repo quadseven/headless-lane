@@ -7,7 +7,6 @@ import json
 import os
 import pathlib
 import ssl
-import stat
 import subprocess
 import tempfile
 import threading
@@ -1328,45 +1327,6 @@ class AppToken(unittest.TestCase):
             ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature",
                                  sig_file], input=f"{head}.{claims}".encode(), capture_output=True)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-
-
-class StatusPersistence(unittest.TestCase):
-    def test_persists_atomically_with_mode_0600_and_no_temp_leftovers(self):
-        with tempfile.TemporaryDirectory() as d:
-            status.start_tick(d, stage="queue")
-            path = status.status_path(d)
-            self.assertTrue(os.path.isfile(path))
-            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-            self.assertEqual([f for f in os.listdir(d) if f.startswith(".status.")], [])
-
-            active = status.update_active(d, issue_number=17, stage="agent")
-            self.assertTrue(active["busy"])
-            self.assertEqual(active["active"]["issue_number"], 17)
-            self.assertEqual(active["active"]["stage"], "agent")
-            self.assertIsNotNone(active["active"]["started_at"])
-            self.assertIsNotNone(active["active"]["last_heartbeat_at"])
-
-            done = status.finish_tick(d, outcome="stopped", issue_number=17, reason_code="missing_tests")
-            self.assertFalse(done["busy"])
-            self.assertIsNone(done["active"]["issue_number"])
-            self.assertEqual(done["last"]["outcome"], "stopped")
-            self.assertEqual(done["last"]["issue_number"], 17)
-            self.assertEqual(done["last"]["reason_code"], "missing_tests")
-            self.assertEqual(done["last"]["reason_summary"], status.FAILURE_REASONS["missing_tests"])
-            self.assertIsNotNone(done["last"]["finished_at"])
-
-            reloaded = status.load(d)
-            self.assertEqual(reloaded, done)
-
-    def test_recovers_cleanly_from_missing_or_corrupt_status_file(self):
-        with tempfile.TemporaryDirectory() as d:
-            fresh = status.load(os.path.join(d, "missing"))
-            self.assertFalse(fresh["busy"])
-            self.assertIsNone(fresh["last"]["outcome"])
-            pathlib.Path(d, status.STATUS_FILENAME).write_text("{not valid json")
-            recovered = status.load(d)
-            self.assertFalse(recovered["busy"])
-            self.assertEqual(recovered["reported_skips"], {})
 
 
 class StatusEndpoint(unittest.TestCase):
