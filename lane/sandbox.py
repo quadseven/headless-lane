@@ -32,13 +32,8 @@ _REAP_POLL_INTERVAL = 0.1
 _REAP_CMD_TIMEOUT = 10
 
 
-def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False, *, reaper=None):
-    """Run a shell command as the unprivileged agent user, scrubbed environment.
-
-    Used for the coding agent AND for the checks, since the checks execute
-    code the agent wrote. The agent user cannot read the lane's state dir.
-    """
-    reap = reap_agent if reaper is None else reaper
+def _build_agent_cmd(cfg, shell_cmd, cwd, *, offline=False) -> list[str]:
+    """Build the argv list for running a shell command in the agent sandbox."""
     inner = f"cd {shlex.quote(cwd)} && {shell_cmd}"
     if cfg.agent_user:
         home = os.path.expanduser("~" + cfg.agent_user)
@@ -80,18 +75,29 @@ def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False, *, reaper=
                 "agent",
                 *cmd,
             ]
-    else:  # tests and single-user installs
-        fallback_home = os.environ.get("HOME") or tempfile.gettempdir()
-        fallback_path = os.environ.get("PATH", "/usr/bin:/bin")
-        cmd = [
-            "env",
-            "-i",
-            f"HOME={fallback_home}",
-            f"PATH={fallback_path}",
-            "bash",
-            "-c",
-            inner,
-        ]
+        return cmd
+    # tests and single-user installs
+    fallback_home = os.environ.get("HOME") or tempfile.gettempdir()
+    fallback_path = os.environ.get("PATH", "/usr/bin:/bin")
+    return [
+        "env",
+        "-i",
+        f"HOME={fallback_home}",
+        f"PATH={fallback_path}",
+        "bash",
+        "-c",
+        inner,
+    ]
+
+
+def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False, *, reaper=None):
+    """Run a shell command as the unprivileged agent user, scrubbed environment.
+
+    Used for the coding agent AND for the checks, since the checks execute
+    code the agent wrote. The agent user cannot read the lane's state dir.
+    """
+    reap = reap_agent if reaper is None else reaper
+    cmd = _build_agent_cmd(cfg, shell_cmd, cwd, offline=offline)
     try:
         return subprocess.run(  # noqa: S603, RUF100
             cmd,
