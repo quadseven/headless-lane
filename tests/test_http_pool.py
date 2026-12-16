@@ -449,6 +449,165 @@ class RequestHelperTests(unittest.TestCase):
             http_pool._decode_response_body(gz_resp, truncated)
 
 
+class CompletePooledResponseTests(unittest.TestCase):
+    """Direct unit tests for _complete_pooled_response."""
+
+    def test_plain_keepalive_response_pools_connection_without_evicting(self):
+        """Plain keep-alive response returns (status, raw) and stores (conn, ts)."""
+        pool = threading.local()
+        key = ("api.example", 443)
+        conn = _FakeConnection("api.example", 443)
+        resp = _FakeResponse(201, b"created")
+        evicted: list[tuple[tuple[str, int], object]] = []
+
+        with unittest.mock.patch("lane.http_pool.time.monotonic", return_value=123.5):
+            result = http_pool._complete_pooled_response(
+                resp,
+                b"created",
+                key,
+                conn,
+                lambda k, c: evicted.append((k, c)),
+                pool=pool,
+            )
+
+        self.assertEqual(result, (201, b"created"))
+        self.assertEqual(evicted, [])
+        self.assertEqual(http_pool._pool_map(pool), {key: (conn, 123.5)})
+
+    def test_gzip_keepalive_response_decompresses_and_pools_connection(self):
+        """Gzip-encoded keep-alive response decompresses body and returns conn to pool."""
+        pool = threading.local()
+        key = ("api.example", 443)
+        conn = _FakeConnection("api.example", 443)
+        compressed = gzip.compress(b"compressed-payload")
+        resp = _FakeResponse(200, compressed, headers={"Content-Encoding": "gzip"})
+        evicted: list[tuple[tuple[str, int], object]] = []
+
+        with unittest.mock.patch("lane.http_pool.time.monotonic", return_value=456.0):
+            result = http_pool._complete_pooled_response(
+                resp,
+                compressed,
+                key,
+                conn,
+                lambda k, c: evicted.append((k, c)),
+                pool=pool,
+            )
+
+        self.assertEqual(result, (200, b"compressed-payload"))
+        self.assertEqual(evicted, [])
+        self.assertEqual(http_pool._pool_map(pool), {key: (conn, 456.0)})
+
+    def test_corrupt_gzip_evicts_connection_and_reraises(self):
+        """OSError, EOFError, and zlib.error during decode evict conn and re-raise."""
+        key = ("api.example", 443)
+        compressed = gzip.compress(b"hello-world")
+
+        # Bad gzip header raises gzip.BadGzipFile (OSError subclass).
+        pool_os = threading.local()
+        conn_os = _FakeConnection("api.example", 443)
+        evicted_os: list[tuple[tuple[str, int], object]] = []
+        bad_resp = _FakeResponse(200, b"not-gzip", headers={"Content-Encoding": "gzip"})
+        with self.assertRaises(OSError):
+            http_pool._complete_pooled_response(
+                bad_resp,
+                b"not-gzip",
+                key,
+                conn_os,
+                lambda k, c: evicted_os.append((k, c)),
+                pool=pool_os,
+            )
+        self.assertEqual(evicted_os, [(key, conn_os)])
+        self.assertEqual(http_pool._pool_map(pool_os), {})
+
+        # Truncated gzip payload raises EOFError.
+        pool_eof = threading.local()
+        conn_eof = _FakeConnection("api.example", 443)
+        evicted_eof: list[tuple[tuple[str, int], object]] = []
+        trunc_resp = _FakeResponse(
+            200, compressed[:-4], headers={"Content-Encoding": "gzip"}
+        )
+        with self.assertRaises(EOFError):
+            http_pool._complete_pooled_response(
+                trunc_resp,
+                compressed[:-4],
+                key,
+                conn_eof,
+                lambda k, c: evicted_eof.append((k, c)),
+                pool=pool_eof,
+            )
+        self.assertEqual(evicted_eof, [(key, conn_eof)])
+        self.assertEqual(http_pool._pool_map(pool_eof), {})
+
+        # Explicit zlib.error also evicts and re-raises.
+        pool_zlib = threading.local()
+        conn_zlib = _FakeConnection("api.example", 443)
+        evicted_zlib: list[tuple[tuple[str, int], object]] = []
+        with (
+            unittest.mock.patch.object(
+                http_pool,
+                "_decode_response_body",
+                side_effect=zlib.error("corrupt deflate"),
+            ),
+            self.assertRaises(zlib.error),
+        ):
+            http_pool._complete_pooled_response(
+                bad_resp,
+                b"bad",
+                key,
+                conn_zlib,
+                lambda k, c: evicted_zlib.append((k, c)),
+                pool=pool_zlib,
+            )
+        self.assertEqual(evicted_zlib, [(key, conn_zlib)])
+        self.assertEqual(http_pool._pool_map(pool_zlib), {})
+
+    def test_closing_response_evicts_instead_of_pooling(self):
+        """Responses with Connection: close or will_close=True evict the connection."""
+        key = ("api.example", 443)
+        cases = [
+            (
+                "connection-header",
+                _FakeResponse(200, b"hdr", headers={"Connection": "keep-alive, Close"}),
+                b"hdr",
+                b"hdr",
+            ),
+            (
+                "will-close",
+                _FakeResponse(200, b"wc", will_close=True),
+                b"wc",
+                b"wc",
+            ),
+            (
+                "gzip-with-close",
+                _FakeResponse(
+                    200,
+                    gzip.compress(b"gz-close"),
+                    headers={"Content-Encoding": "gzip", "Connection": "close"},
+                ),
+                gzip.compress(b"gz-close"),
+                b"gz-close",
+            ),
+        ]
+        for label, resp, raw, expected_body in cases:
+            with self.subTest(case=label):
+                pool = threading.local()
+                conn = _FakeConnection("api.example", 443)
+                evicted: list[tuple[tuple[str, int], object]] = []
+
+                result = http_pool._complete_pooled_response(
+                    resp,
+                    raw,
+                    key,
+                    conn,
+                    lambda k, c, ev=evicted: ev.append((k, c)),
+                    pool=pool,
+                )
+
+                self.assertEqual(result, (200, expected_body))
+                self.assertEqual(evicted, [(key, conn)])
+                self.assertEqual(http_pool._pool_map(pool), {})
+
+
 class ProxyAndOpenerTests(unittest.TestCase):
     """Tests for _uses_https_proxy and _opener_request helpers."""
 
