@@ -219,11 +219,11 @@ class ChangedFilesTests(unittest.TestCase):
             )
 
 
-class BackwardsCompatibilityTests(unittest.TestCase):
-    """Verify lane.tick continues to re-export gitops symbols unchanged."""
+class TickBoundaryTests(unittest.TestCase):
+    """Verify lane.tick exposes only the gitops helpers it uses."""
 
-    def test_tick_reexports_gitops_symbols(self):
-        self.assertIs(tick.GitCommandError, gitops.GitCommandError)
+    def test_tick_boundary_for_gitops_symbols(self):
+        self.assertFalse(hasattr(tick, "GitCommandError"))
         self.assertIs(tick.git, gitops.git)
         self.assertIs(tick.changed_files, gitops.changed_files)
 

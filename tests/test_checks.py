@@ -360,17 +360,21 @@ class ValidateGreenResultTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "green_check_invalid")
 
 
-class BackwardsCompatibilityTests(unittest.TestCase):
-    """Verify lane.tick re-exports lane.errors and lane.checks symbols unchanged."""
+class TickBoundaryTests(unittest.TestCase):
+    """Verify lane.tick exposes only the checks/errors symbols it uses."""
 
-    def test_tick_reexports_errors_and_checks_symbols(self):
+    def test_tick_boundary_for_errors_and_checks_symbols(self):
         self.assertIs(tick.Rejected, errors.Rejected)
-        self.assertIs(tick.FORBIDDEN_PREFIXES, checks.FORBIDDEN_PREFIXES)
-        self.assertIs(tick._UNITTEST_SUMMARY, checks._UNITTEST_SUMMARY)
         self.assertIs(tick.split_changes, checks.split_changes)
-        self.assertIs(tick.parse_unittest_result, checks.parse_unittest_result)
-        self.assertIs(tick._validate_red_result, checks._validate_red_result)
-        self.assertIs(tick._validate_green_result, checks._validate_green_result)
+        for name in (
+            "FORBIDDEN_PREFIXES",
+            "_UNITTEST_SUMMARY",
+            "parse_unittest_result",
+            "_validate_red_result",
+            "_validate_green_result",
+        ):
+            with self.subTest(symbol=name):
+                self.assertFalse(hasattr(tick, name))
 
 
 if __name__ == "__main__":

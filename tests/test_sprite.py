@@ -173,13 +173,13 @@ class SpriteHoldTests(unittest.TestCase):
         )
 
 
-class BackwardsCompatReexportsTests(unittest.TestCase):
-    """Verify lane.tick keeps backwards-compatible SOCK and hold re-exports."""
+class TickBoundaryTests(unittest.TestCase):
+    """Verify lane.tick keeps hold and no longer re-exports SOCK."""
 
-    def test_tick_reexports_sock_and_hold(self):
-        self.assertIs(tick.SOCK, sprite.SOCK)
+    def test_tick_boundary_for_sprite_symbols(self):
+        self.assertFalse(hasattr(tick, "SOCK"))
         self.assertIs(tick.hold, sprite.hold)
-        self.assertEqual(tick.SOCK, "/.sprite/api.sock")
+        self.assertEqual(sprite.SOCK, "/.sprite/api.sock")
 
     def test_tick_patching_os_and_subprocess_still_works(self):
         calls = []

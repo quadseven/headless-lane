@@ -20,9 +20,9 @@ When a pitfall costs a retry or a wrong turn, add one line under `## Pitfalls` b
 
 ## Lane guardrails and conventions
 
-- Automated lane ticks cannot modify `.github/`, `lane/`, or `deploy/` (`FORBIDDEN_PREFIXES` in `lane/tick.py`).
+- Automated lane ticks cannot modify `.github/`, `lane/`, or `deploy/` (`FORBIDDEN_PREFIXES` in `lane/checks.py`).
 - Pull requests opened by the lane reference issues with `Refs #N` (never closing keywords) and never auto-merge (`lane/prbody.py`, `lane/tick.py`).
-- Keep `README.md` in sync with `lane/config.py`, `lane/server.py`, and repository paths (enforced by `tests/test_readme_doc.py`), and keep `AGENTS.md` in sync with repository paths, `lane/config.py`, and `lane/tick.py` (enforced by `tests/test_agents_doc.py`).
+- Keep `README.md` in sync with `lane/config.py`, `lane/server.py`, and repository paths (enforced by `tests/test_readme_doc.py`), and keep `AGENTS.md` in sync with repository paths, `lane/config.py`, and `lane/checks.py` (enforced by `tests/test_agents_doc.py`).
 
 ## Pitfalls
 
