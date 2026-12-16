@@ -136,6 +136,19 @@ def _read_nofollow(path):
         return fh.read()
 
 
+def _stage_changed_file(agent_dir, real_agent, snap, rel):
+    """Validate rel stays inside real_agent and copy it into snap without symlinks."""
+    real = os.path.realpath(os.path.join(agent_dir, rel))
+    if not real.startswith(real_agent + os.sep):
+        raise Rejected(
+            "a changed file resolves outside the agent copy: " + rel,
+            code="path_outside_agent_copy",
+        )
+    dst = pathlib.Path(snap, rel)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(_read_nofollow(os.path.join(agent_dir, rel)))
+
+
 def snapshot(agent_dir, work, snap, *, diff_fn=None):
     """Copy the agent's changes into root-owned staging once its processes are gone.
 
@@ -152,15 +165,7 @@ def snapshot(agent_dir, work, snap, *, diff_fn=None):
     os.makedirs(snap, mode=_SNAP_DIR_MODE)
     real_agent = os.path.realpath(agent_dir)
     for rel in changed:
-        real = os.path.realpath(os.path.join(agent_dir, rel))
-        if not real.startswith(real_agent + os.sep):
-            raise Rejected(
-                "a changed file resolves outside the agent copy: " + rel,
-                code="path_outside_agent_copy",
-            )
-        dst = pathlib.Path(snap, rel)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(_read_nofollow(os.path.join(agent_dir, rel)))
+        _stage_changed_file(agent_dir, real_agent, snap, rel)
     return changed, deleted
 
 
