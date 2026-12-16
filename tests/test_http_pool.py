@@ -9,6 +9,7 @@ import unittest
 import unittest.mock
 import urllib.error
 import urllib.parse
+import zlib
 
 from lane import github, http_pool
 
@@ -366,6 +367,86 @@ class HttpPoolReuseAndEvictionTests(unittest.TestCase):
         self.assertTrue(c1.closed)
         self.assertTrue(c2.closed)
         self.assertEqual(http_pool._pool_map(), {})
+
+
+class RequestHelperTests(unittest.TestCase):
+    """Direct unit tests for _request_target, _keepalive_headers, and _decode_response_body."""
+
+    def test_request_target(self):
+        """Builds request target from path and optional query string."""
+        cases = [
+            ("https://example.com", "/"),
+            ("https://example.com/v1/items", "/v1/items"),
+            (
+                "https://example.com/v1/items?page=2&per_page=10",
+                "/v1/items?page=2&per_page=10",
+            ),
+            ("https://example.com?page=1", "/?page=1"),
+        ]
+        for url, expected in cases:
+            with self.subTest(url=url):
+                parsed = urllib.parse.urlsplit(url)
+                self.assertEqual(http_pool._request_target(parsed), expected)
+
+    def test_keepalive_headers(self):
+        """Copies headers without mutating caller dict and sets keep-alive/gzip."""
+        caller_headers = {
+            "Accept": "application/json",
+            "X-Trace": "abc",
+            "Connection": "close",
+            "Accept-Encoding": "identity",
+        }
+        snapshot = dict(caller_headers)
+
+        result = http_pool._keepalive_headers(caller_headers)
+
+        self.assertEqual(caller_headers, snapshot)
+        self.assertIsNot(result, caller_headers)
+        self.assertEqual(
+            result,
+            {
+                "Accept": "application/json",
+                "X-Trace": "abc",
+                "Connection": "keep-alive",
+                "Accept-Encoding": "gzip",
+            },
+        )
+
+    def test_decode_response_body(self):
+        """Decompresses non-empty gzip bodies and passes through plain or empty bodies."""
+        plain_resp = _FakeResponse(200, b"plain-text")
+        self.assertEqual(
+            http_pool._decode_response_body(plain_resp, b"plain-text"),
+            b"plain-text",
+        )
+
+        identity_resp = _FakeResponse(
+            200, b"plain-text", headers={"Content-Encoding": "identity"}
+        )
+        self.assertEqual(
+            http_pool._decode_response_body(identity_resp, b"plain-text"),
+            b"plain-text",
+        )
+
+        empty_gz_resp = _FakeResponse(204, b"", headers={"Content-Encoding": "gzip"})
+        self.assertEqual(http_pool._decode_response_body(empty_gz_resp, b""), b"")
+
+        payload = gzip.compress(b"hello-world")
+        gz_resp = _FakeResponse(200, payload, headers={"Content-Encoding": "GZip"})
+        self.assertEqual(
+            http_pool._decode_response_body(gz_resp, payload),
+            b"hello-world",
+        )
+
+        bad_gz_resp = _FakeResponse(
+            200, b"not-gzip", headers={"Content-Encoding": "gzip"}
+        )
+        with self.assertRaises((OSError, EOFError, zlib.error)):
+            http_pool._decode_response_body(bad_gz_resp, b"not-gzip")
+
+        truncated = payload[:-4]
+        with self.assertRaises((OSError, EOFError, zlib.error)):
+            http_pool._decode_response_body(gz_resp, truncated)
 
 
 class ProxyAndOpenerTests(unittest.TestCase):
