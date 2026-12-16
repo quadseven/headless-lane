@@ -17,6 +17,25 @@ import threading
 SOCK = "/.sprite/api.sock"
 
 
+def _api_request(method: str, path: str, body: dict | None = None) -> None:
+    """Send a single Tasks API request over ``SOCK``, logging transport errors."""
+    cmd = [
+        "curl",
+        "-s",
+        "--unix-socket",
+        SOCK,
+        "-X",
+        method,
+        "http://sprite" + path,
+    ]
+    if body is not None:
+        cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
+    try:  # the hold is a courtesy: a slow Sprite API never fails a tick
+        subprocess.run(cmd, check=False, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(f"sprite task {method} {path}: {err!r}", file=sys.stderr)
+
+
 @contextlib.contextmanager
 def hold(name: str = "headless-lane"):
     """Keep the Sprite awake for the duration of the context via the Tasks API.
@@ -31,29 +50,11 @@ def hold(name: str = "headless-lane"):
         yield
         return
     stop = threading.Event()
-
-    def api(method: str, path: str, body=None) -> None:
-        cmd = [
-            "curl",
-            "-s",
-            "--unix-socket",
-            SOCK,
-            "-X",
-            method,
-            "http://sprite" + path,
-        ]
-        if body is not None:
-            cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
-        try:  # the hold is a courtesy: a slow Sprite API never fails a tick
-            subprocess.run(cmd, check=False, capture_output=True, timeout=30)  # noqa: S603, RUF100
-        except (OSError, subprocess.TimeoutExpired) as err:
-            print(f"sprite task {method} {path}: {err!r}", file=sys.stderr)
-
-    api("POST", "/v1/tasks", {"name": name, "expire": "5m"})
+    _api_request("POST", "/v1/tasks", {"name": name, "expire": "5m"})
 
     def beat() -> None:
         while not stop.wait(60):
-            api("PUT", f"/v1/tasks/{name}", {"expire": "5m"})
+            _api_request("PUT", f"/v1/tasks/{name}", {"expire": "5m"})
 
     t = threading.Thread(target=beat, daemon=True)
     t.start()
@@ -61,4 +62,4 @@ def hold(name: str = "headless-lane"):
         yield
     finally:
         stop.set()
-        api("DELETE", f"/v1/tasks/{name}")
+        _api_request("DELETE", f"/v1/tasks/{name}")

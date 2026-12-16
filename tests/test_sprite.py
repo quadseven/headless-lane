@@ -10,6 +10,89 @@ from unittest import mock
 from lane import sprite, tick
 
 
+class SpriteApiRequestTests(unittest.TestCase):
+    """Verify _api_request command building and transport error suppression."""
+
+    def test_request_without_body_omits_header_and_data_flags(self):
+        """_api_request omits -H and -d flags when body is None."""
+        with mock.patch.object(sprite.subprocess, "run") as run_mock:
+            sprite._api_request("DELETE", "/v1/tasks/worker-1")
+
+        run_mock.assert_called_once_with(
+            [
+                "curl",
+                "-s",
+                "--unix-socket",
+                sprite.SOCK,
+                "-X",
+                "DELETE",
+                "http://sprite/v1/tasks/worker-1",
+            ],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def test_request_with_json_body_appends_header_and_payload(self):
+        """_api_request appends JSON header and serialized payload when body is set."""
+        payload = {"name": "worker-1", "expire": "5m"}
+        with mock.patch.object(sprite.subprocess, "run") as run_mock:
+            sprite._api_request("POST", "/v1/tasks", payload)
+
+        run_mock.assert_called_once_with(
+            [
+                "curl",
+                "-s",
+                "--unix-socket",
+                sprite.SOCK,
+                "-X",
+                "POST",
+                "http://sprite/v1/tasks",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                json.dumps(payload),
+            ],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def test_logs_and_suppresses_oserror(self):
+        """_api_request logs OSError to sys.stderr and suppresses the exception."""
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                sprite.subprocess, "run", side_effect=OSError("curl not found")
+            ),
+            mock.patch.object(sprite.sys, "stderr", stderr),
+        ):
+            sprite._api_request("POST", "/v1/tasks", {"name": "flaky", "expire": "5m"})
+
+        self.assertEqual(
+            stderr.getvalue(),
+            "sprite task POST /v1/tasks: OSError('curl not found')\n",
+        )
+
+    def test_logs_and_suppresses_timeout_expired(self):
+        """_api_request logs TimeoutExpired to sys.stderr and suppresses it."""
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                sprite.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(["curl"], 30),
+            ),
+            mock.patch.object(sprite.sys, "stderr", stderr),
+        ):
+            sprite._api_request("DELETE", "/v1/tasks/flaky")
+
+        self.assertEqual(
+            stderr.getvalue(),
+            "sprite task DELETE /v1/tasks/flaky: TimeoutExpired(['curl'], 30)\n",
+        )
+
+
 class SpriteHoldTests(unittest.TestCase):
     """Verify sprite.hold lifecycle, heartbeat, error handling, and re-exports."""
 
