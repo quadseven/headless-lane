@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import config, errors, github, report, status, tick, trust
+from lane import config, errors, github, reasons, report, status, tick, trust
 
 
 def _sample_issue(
@@ -744,8 +744,8 @@ class TrustGateSkips(unittest.TestCase):
         ]
         codes = set()
         for raw in samples:
-            code, summary = status.classify_skip(raw)
-            self.assertIn(code, status.SKIP_REASONS)
+            code, summary = reasons.classify_skip(raw)
+            self.assertIn(code, reasons.SKIP_REASONS)
             self.assertNotEqual(code, "untrusted_issue")
             self.assertNotIn("outsider", summary)
             codes.add(code)

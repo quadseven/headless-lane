@@ -54,9 +54,9 @@ class StatusHelpers(unittest.TestCase):
         first["reported_skips"]["1"] = {"reason_code": "no_label_event"}
         self.assertEqual(second["reported_skips"], {})
 
-    def test_reexports_reason_symbols_from_lane_reasons(self):
-        """Re-export allowlists and classifiers identically from lane.reasons."""
-        exported = (
+    def test_does_not_expose_retired_reason_reexports(self):
+        """Retired reason symbols are absent on lane.status and live in lane.reasons."""
+        retired = (
             "FAILURE_REASONS",
             "SKIP_REASONS",
             "_EXACT_SKIP_REASONS",
@@ -65,9 +65,10 @@ class StatusHelpers(unittest.TestCase):
             "_match_skip_code",
             "classify_skip",
         )
-        for name in exported:
+        for name in retired:
             with self.subTest(symbol=name):
-                self.assertIs(getattr(status, name), getattr(reasons, name))
+                self.assertFalse(hasattr(status, name))
+                self.assertTrue(hasattr(reasons, name))
 
 
 class StatusNormalization(unittest.TestCase):
@@ -98,12 +99,12 @@ class StatusNormalization(unittest.TestCase):
             {
                 "4": {
                     "reason_code": "edited_after_label",
-                    "reason_summary": status.SKIP_REASONS["edited_after_label"],
+                    "reason_summary": reasons.SKIP_REASONS["edited_after_label"],
                     "reported_at": "2026-01-01T00:00:00Z",
                 },
                 "5": {
                     "reason_code": "no_label_event",
-                    "reason_summary": status.SKIP_REASONS["no_label_event"],
+                    "reason_summary": reasons.SKIP_REASONS["no_label_event"],
                     "reported_at": None,
                 },
             },
@@ -148,7 +149,7 @@ class StatusNormalization(unittest.TestCase):
             {
                 "9": {
                     "reason_code": "retitled_after_label",
-                    "reason_summary": status.SKIP_REASONS["retitled_after_label"],
+                    "reason_summary": reasons.SKIP_REASONS["retitled_after_label"],
                     "reported_at": "2026-01-02T03:04:05Z",
                 }
             },
@@ -183,7 +184,7 @@ class StatusPersistence(unittest.TestCase):
             self.assertEqual(done["last"]["reason_code"], "missing_tests")
             self.assertEqual(
                 done["last"]["reason_summary"],
-                status.FAILURE_REASONS["missing_tests"],
+                reasons.FAILURE_REASONS["missing_tests"],
             )
             self.assertIsNotNone(done["last"]["finished_at"])
 
@@ -353,7 +354,7 @@ class TickLifecycle(unittest.TestCase):
             self.assertEqual(skip_done["last"]["reason_code"], "edited_after_label")
             self.assertEqual(
                 skip_done["last"]["reason_summary"],
-                status.SKIP_REASONS["edited_after_label"],
+                reasons.SKIP_REASONS["edited_after_label"],
             )
 
             unknown_done = status.finish_tick(
@@ -366,7 +367,7 @@ class TickLifecycle(unittest.TestCase):
             self.assertEqual(unknown_done["last"]["reason_code"], "internal_error")
             self.assertEqual(
                 unknown_done["last"]["reason_summary"],
-                status.FAILURE_REASONS["internal_error"],
+                reasons.FAILURE_REASONS["internal_error"],
             )
 
             summary_only = status.finish_tick(
@@ -401,7 +402,7 @@ class SkipTracking(unittest.TestCase):
             self.assertEqual(persisted["reason_code"], "edited_after_label")
             self.assertEqual(
                 persisted["reason_summary"],
-                status.SKIP_REASONS["edited_after_label"],
+                reasons.SKIP_REASONS["edited_after_label"],
             )
             self.assertEqual(persisted["reported_at"], "2026-05-01T11:00:00Z")
 
@@ -424,7 +425,7 @@ class SkipTracking(unittest.TestCase):
             self.assertEqual(updated["reason_code"], "retitled_after_label")
             self.assertEqual(
                 updated["reason_summary"],
-                status.SKIP_REASONS["retitled_after_label"],
+                reasons.SKIP_REASONS["retitled_after_label"],
             )
             self.assertEqual(updated["reported_at"], "2026-05-01T11:10:00Z")
 
@@ -435,7 +436,7 @@ class SkipTracking(unittest.TestCase):
             entry = status.load(d)["reported_skips"]["15"]
             self.assertEqual(entry["reason_code"], "untrusted_issue")
             self.assertEqual(
-                entry["reason_summary"], status.SKIP_REASONS["untrusted_issue"]
+                entry["reason_summary"], reasons.SKIP_REASONS["untrusted_issue"]
             )
             self.assertFalse(status.record_skip(d, 15, "another_unknown", "raw"))
 

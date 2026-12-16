@@ -2,8 +2,7 @@
 
 Persists a root-owned JSON status snapshot inside LANE_WORKDIR (mode 0600)
 via atomic temp-file replacement so state survives Sprite sleep and restarts.
-Allowlisted failure and trust-gate skip reason codes live in ``lane.reasons``
-and are re-exported here for backwards compatibility.
+Allowlisted failure and trust-gate skip reason codes live in ``lane.reasons``.
 """
 
 import datetime
@@ -12,15 +11,7 @@ import os
 import tempfile
 import threading
 
-from .reasons import (
-    _EXACT_SKIP_REASONS as _EXACT_SKIP_REASONS,
-    _PREFIX_SKIP_REASONS as _PREFIX_SKIP_REASONS,
-    FAILURE_REASONS as FAILURE_REASONS,
-    SKIP_REASONS as SKIP_REASONS,
-    _match_skip_code as _match_skip_code,
-    classify_error as classify_error,
-    classify_skip as classify_skip,
-)
+from . import reasons
 
 STATUS_FILENAME = "status.json"
 
@@ -63,12 +54,12 @@ def _normalize_skips(raw_skips) -> dict:
         if (
             isinstance(k, str)
             and isinstance(v, dict)
-            and v.get("reason_code") in SKIP_REASONS
+            and v.get("reason_code") in reasons.SKIP_REASONS
         ):
             code = v["reason_code"]
             skips[k] = {
                 "reason_code": code,
-                "reason_summary": SKIP_REASONS[code],
+                "reason_summary": reasons.SKIP_REASONS[code],
                 "reported_at": v.get("reported_at"),
             }
     return skips
@@ -171,15 +162,15 @@ def finish_tick(
     now = utc_now()
     safe_code = None
     safe_summary = None
-    if reason_code in FAILURE_REASONS:
+    if reason_code in reasons.FAILURE_REASONS:
         safe_code = reason_code
-        safe_summary = FAILURE_REASONS[reason_code]
-    elif reason_code in SKIP_REASONS:
+        safe_summary = reasons.FAILURE_REASONS[reason_code]
+    elif reason_code in reasons.SKIP_REASONS:
         safe_code = reason_code
-        safe_summary = SKIP_REASONS[reason_code]
+        safe_summary = reasons.SKIP_REASONS[reason_code]
     elif reason_code is not None:
         safe_code = "internal_error"
-        safe_summary = FAILURE_REASONS["internal_error"]
+        safe_summary = reasons.FAILURE_REASONS["internal_error"]
     elif reason_summary is not None:
         safe_summary = None
     with _lock:
@@ -205,8 +196,8 @@ def record_skip(
     workdir: str, issue_number: int, reason_code: str, reason_summary: str
 ) -> bool:
     """Record a trust-gate skip; return True if this (issue, reason) is new."""
-    code = reason_code if reason_code in SKIP_REASONS else "untrusted_issue"
-    summary = SKIP_REASONS[code]
+    code = reason_code if reason_code in reasons.SKIP_REASONS else "untrusted_issue"
+    summary = reasons.SKIP_REASONS[code]
     key = str(issue_number)
     now = utc_now()
     with _lock:

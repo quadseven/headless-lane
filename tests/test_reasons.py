@@ -60,13 +60,13 @@ def _resolve_raise_code(
         code = _ALLOWED_RAISE_DEFAULTS[name]
     else:
         return None, f"missing explicit code at {module_name}:{node.lineno}"
-    if code not in status.FAILURE_REASONS:
+    if code not in reasons.FAILURE_REASONS:
         return None, f"unlisted code {code} at {module_name}:{node.lineno}"
     return code, None
 
 
 def _check_lane_raise_sites(module_name: str, source: str):
-    """Audit every raise statement in a lane module against status.FAILURE_REASONS."""
+    """Audit every raise statement in a lane module against reasons.FAILURE_REASONS."""
     tree = ast.parse(source, filename=module_name)
     found_codes = set()
     raise_count = 0
@@ -247,9 +247,12 @@ class ClassifySkip(unittest.TestCase):
                 self.assertNotIn("completely unknown", summary)
 
 
-class StatusBackwardsCompatibility(unittest.TestCase):
-    def test_status_reexports_reason_symbols_identically(self):
-        exported = (
+class StatusReasonsBoundary(unittest.TestCase):
+    """Verify legacy lane.reasons re-exports are retired on lane.status."""
+
+    def test_status_does_not_expose_retired_reason_reexports(self):
+        """Retired reason symbols are absent on lane.status and live in lane.reasons."""
+        retired = (
             "FAILURE_REASONS",
             "SKIP_REASONS",
             "_EXACT_SKIP_REASONS",
@@ -258,9 +261,10 @@ class StatusBackwardsCompatibility(unittest.TestCase):
             "_match_skip_code",
             "classify_skip",
         )
-        for name in exported:
+        for name in retired:
             with self.subTest(symbol=name):
-                self.assertIs(getattr(status, name), getattr(reasons, name))
+                self.assertFalse(hasattr(status, name))
+                self.assertTrue(hasattr(reasons, name))
 
 
 class ReasonCodes(unittest.TestCase):
@@ -298,7 +302,7 @@ class ReasonCodes(unittest.TestCase):
         self.assertEqual(violations, [])
         self.assertGreater(raise_count, 0)
         self.assertTrue(found_codes)
-        self.assertTrue(found_codes.issubset(status.FAILURE_REASONS))
+        self.assertTrue(found_codes.issubset(reasons.FAILURE_REASONS))
 
     def test_raise_site_checker_rejects_unmapped_raises_and_unknown_codes(self):
         """AST raise-site checker flags unmapped raises and unknown reason codes."""
@@ -341,7 +345,7 @@ class ReasonCodes(unittest.TestCase):
         """PR plan validation errors map to specific PR plan reason codes."""
         with self.assertRaises(ValueError) as ctx1:
             prbody.render(7, dict(_PLAN, acceptance=["one"]))
-        code1, summary1 = status.classify_error(ctx1.exception)
+        code1, summary1 = reasons.classify_error(ctx1.exception)
         self.assertEqual(code1, "invalid_pr_plan")
         self.assertIn("PR plan", summary1)
 
@@ -350,7 +354,7 @@ class ReasonCodes(unittest.TestCase):
             self.assertRaises(ValueError) as ctx2,
         ):
             prbody.render(7, dict(_PLAN, why="Closes #7"))
-        code2, summary2 = status.classify_error(ctx2.exception)
+        code2, summary2 = reasons.classify_error(ctx2.exception)
         self.assertEqual(code2, "pr_plan_closing_keyword")
         self.assertIn("closing keyword", summary2)
 
@@ -361,14 +365,14 @@ class ReasonCodes(unittest.TestCase):
         with self.assertRaises(ValueError) as bad_path:
             gh.call("GET", "repos/o/r")
         self.assertEqual(
-            status.classify_error(bad_path.exception)[0], "invalid_github_path"
+            reasons.classify_error(bad_path.exception)[0], "invalid_github_path"
         )
 
         gh_http = GitHub("http://api.example", "o/r", "t")
         with self.assertRaises(ValueError) as bad_url:
             gh_http.call("GET", "/repos/o/r")
         self.assertEqual(
-            status.classify_error(bad_url.exception)[0], "insecure_github_url"
+            reasons.classify_error(bad_url.exception)[0], "insecure_github_url"
         )
 
         http_err = urllib.error.HTTPError(
@@ -382,23 +386,23 @@ class ReasonCodes(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError) as api_err:
             gh_fail.call("GET", "/repos/o/r")
-        code, summary = status.classify_error(api_err.exception)
+        code, summary = reasons.classify_error(api_err.exception)
         self.assertEqual(code, "github_api_error")
         self.assertNotIn("SECRET_TOKEN_XYZ", summary)
 
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(RuntimeError) as git_err:
                 tick.git(["status"], d)
-            code, summary = status.classify_error(git_err.exception)
+            code, summary = reasons.classify_error(git_err.exception)
             self.assertEqual(code, "git_error")
             self.assertNotIn(d, summary)
 
-        code, summary = status.classify_error(subprocess.TimeoutExpired(["cmd"], 10))
+        code, summary = reasons.classify_error(subprocess.TimeoutExpired(["cmd"], 10))
         self.assertEqual(code, "timeout")
         self.assertIn("wall-clock", summary)
 
         # Fallback for unexpected error never leaks message
-        code, summary = status.classify_error(RuntimeError(raw_stderr))
+        code, summary = reasons.classify_error(RuntimeError(raw_stderr))
         self.assertEqual(code, "internal_error")
         self.assertNotIn("SECRET_TOKEN_XYZ", summary)
 
