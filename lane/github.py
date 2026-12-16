@@ -114,6 +114,7 @@ class GitHub:
         self._open = opener or urllib.request.urlopen
         self._permissions = {}
         self._trust_views = {}
+        self.visible = None
 
     def call(self, method: str, path: str, body=None, auth: str = ""):
         if not path.startswith("/") or path.startswith("//"):
@@ -180,24 +181,34 @@ class GitHub:
     def comment(self, number: int, note: str):
         self.call("POST", f"/repos/{self.repo}/issues/{number}/comments", body={"body": note})
 
-    def untrusted_reason(self, number: int, label: str):
-        """None if a writer applied the lane label after the issue's last edit.
+    def check_trust(
+        self, number: int, label: str
+    ) -> tuple[str | None, dict[str, str] | None]:
+        """Return ``(reason, visible)`` from the issue trust-gate evaluation.
 
         Anyone can open an issue on a public repository; only someone with
         write access can label it. An edit after labelling voids the label.
-        On success, self.visible holds GitHub's rendered title and body.
+        Returns ``(None, {"title": ..., "body": ...})`` when verified, or
+        ``(reason, None)`` when rejected.
         """
         if number in self._trust_views:
             issue = self._trust_views.pop(number)
         else:
             issue = self._trust_view(number)
-        reason, visible = evaluate_trust(
+        return evaluate_trust(
             issue,
             label,
             self._labeller_reason,
             hidden_markup=_hidden_markup,
             edited_after_fn=_edited_after,
         )
+
+    def untrusted_reason(self, number: int, label: str):
+        """Compatibility wrapper around ``check_trust`` returning only ``reason``.
+
+        On success, ``self.visible`` holds GitHub's rendered title and body.
+        """
+        reason, visible = self.check_trust(number, label)
         if reason is None:
             self.visible = visible
         return reason

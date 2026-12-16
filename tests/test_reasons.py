@@ -422,9 +422,11 @@ class ReasonCodes(unittest.TestCase):
             }
             fake_gh = unittest.mock.Mock()
             fake_gh.queue.return_value = [issue]
-            fake_gh.untrusted_reason.return_value = None
+            fake_gh.check_trust.return_value = (
+                None,
+                {"title": "Fix bug", "body": "desc"},
+            )
             fake_gh.call.return_value = issue
-            fake_gh.visible = {"title": "Fix bug", "body": "desc"}
 
             err = prbody.InvalidPlan(
                 "PR plan rejected: SECRET_AGENT_TEXT", code="invalid_pr_plan"

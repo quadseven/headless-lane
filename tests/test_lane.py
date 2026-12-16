@@ -424,9 +424,11 @@ class TickErrorHandling(unittest.TestCase):
                      "html_url": "https://example.com/o/r/issues/42"}
             gh = unittest.mock.Mock()
             gh.queue.return_value = [issue]
-            gh.untrusted_reason.return_value = None
+            gh.check_trust.return_value = (
+                None,
+                {"title": issue["title"], "body": issue["body"]},
+            )
             gh.call.return_value = issue
-            gh.visible = {"title": issue["title"], "body": issue["body"]}
 
             stderr = io.StringIO()
             with unittest.mock.patch.object(tick, "GitHub", return_value=gh), \

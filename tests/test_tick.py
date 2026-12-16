@@ -187,9 +187,9 @@ class TickOrchestrationTests(unittest.TestCase):
                 {"number": 5, "title": "First", "html_url": "https://example.com/5"},
                 {"number": 6, "title": "Second", "html_url": "https://example.com/6"},
             ]
-            gh.untrusted_reason.side_effect = [
-                "labelled by outsider, who has no write access",
-                "edited after it was labelled",
+            gh.check_trust.side_effect = [
+                ("labelled by outsider, who has no write access", None),
+                ("edited after it was labelled", None),
             ]
             sent = []
             stderr = io.StringIO()
@@ -228,8 +228,10 @@ class TickOrchestrationTests(unittest.TestCase):
             }
             gh = unittest.mock.Mock()
             gh.queue.return_value = [untrusted, trusted]
-            gh.untrusted_reason.side_effect = ["edited after it was labelled", None]
-            gh.visible = {"title": "Verified title", "body": "Verified body"}
+            gh.check_trust.side_effect = [
+                ("edited after it was labelled", None),
+                (None, {"title": "Verified title", "body": "Verified body"}),
+            ]
             sent = []
             stderr = io.StringIO()
 
@@ -247,7 +249,7 @@ class TickOrchestrationTests(unittest.TestCase):
 
             gh.prefetch_trust_views.assert_called_once_with([12, 13])
             self.assertEqual(
-                gh.untrusted_reason.call_args_list,
+                gh.check_trust.call_args_list,
                 [
                     unittest.mock.call(12, cfg.label),
                     unittest.mock.call(13, cfg.label),
@@ -273,9 +275,11 @@ class TickOrchestrationTests(unittest.TestCase):
             issue = {"number": 15, "title": "Raw", "body": "Raw", "html_url": "https://example.com/15"}
             gh = unittest.mock.Mock()
             gh.queue.return_value = [issue]
-            gh.untrusted_reason.return_value = None
+            gh.check_trust.return_value = (
+                None,
+                {"title": "Visible title", "body": "Visible body"},
+            )
             gh.call.return_value = issue
-            gh.visible = {"title": "Visible title", "body": "Visible body"}
 
             with (
                 unittest.mock.patch.object(tick, "GitHub", return_value=gh),
@@ -338,9 +342,11 @@ class TickOrchestrationTests(unittest.TestCase):
                 }
                 gh = unittest.mock.Mock()
                 gh.queue.return_value = [issue]
-                gh.untrusted_reason.return_value = None
+                gh.check_trust.return_value = (
+                    None,
+                    {"title": "Bug", "body": "Details"},
+                )
                 gh.call.return_value = issue
-                gh.visible = {"title": "Bug", "body": "Details"}
                 sent = []
                 stderr = io.StringIO()
 
@@ -383,9 +389,11 @@ class TickOrchestrationTests(unittest.TestCase):
             issue = {"number": 22, "title": "Bug", "body": "Details", "html_url": "https://example.com/22"}
             gh = unittest.mock.Mock()
             gh.queue.return_value = [issue]
-            gh.untrusted_reason.return_value = None
+            gh.check_trust.return_value = (
+                None,
+                {"title": "Bug", "body": "Details"},
+            )
             gh.call.return_value = issue
-            gh.visible = {"title": "Bug", "body": "Details"}
             gh.comment.side_effect = RuntimeError("github unreachable")
             stderr = io.StringIO()
 
