@@ -5,6 +5,7 @@ via atomic temp-file replacement so state survives Sprite sleep and restarts.
 Allowlisted failure and trust-gate skip reason codes live in ``lane.reasons``.
 """
 
+import contextlib
 import datetime
 import json
 import os
@@ -102,10 +103,7 @@ def _load_unlocked(workdir: str) -> dict:
         return _default_state()
 
 
-def _save_unlocked(workdir: str, state: dict) -> dict:
-    os.makedirs(workdir, exist_ok=True)
-    target = status_path(workdir)
-    data = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
+def _write_atomic(workdir: str, target: str, data: bytes) -> None:
     fd, tmp_path = tempfile.mkstemp(dir=workdir, prefix=".status.", suffix=".tmp")
     try:
         os.chmod(tmp_path, 0o600)
@@ -115,11 +113,16 @@ def _save_unlocked(workdir: str, state: dict) -> dict:
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-        except OSError:
-            pass
         raise
+
+
+def _save_unlocked(workdir: str, state: dict) -> dict:
+    os.makedirs(workdir, exist_ok=True)
+    target = status_path(workdir)
+    data = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
+    _write_atomic(workdir, target, data)
     return state
 
 

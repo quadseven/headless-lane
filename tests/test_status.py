@@ -293,6 +293,75 @@ class StatusPersistence(unittest.TestCase):
             real_unlink(created_tmps[0])
 
 
+class WriteAtomicTests(unittest.TestCase):
+    """Direct unit tests for lane.status._write_atomic."""
+
+    def test_writes_new_file_and_replaces_existing_target_atomically(self):
+        """Write new bytes and replace an existing file with mode 0600 and no tmps."""
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "snapshot.json")
+            first_payload = b'{"step": 1}\n'
+            status._write_atomic(d, target, first_payload)
+
+            self.assertEqual(pathlib.Path(target).read_bytes(), first_payload)
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+            self.assertEqual([f for f in os.listdir(d) if f.startswith(".status.")], [])
+
+            second_payload = b'{"step": 2}\n'
+            status._write_atomic(d, target, second_payload)
+
+            self.assertEqual(pathlib.Path(target).read_bytes(), second_payload)
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+            self.assertEqual([f for f in os.listdir(d) if f.startswith(".status.")], [])
+
+    def test_unlinks_temp_file_and_preserves_existing_target_on_replace_error(self):
+        """Clean up temp file, propagate error, and leave prior target intact."""
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "snapshot.json")
+            original = b'{"version": 1}\n'
+            pathlib.Path(target).write_bytes(original)
+
+            with (
+                unittest.mock.patch.object(
+                    status.os, "replace", side_effect=OSError("replace failed")
+                ),
+                self.assertRaisesRegex(OSError, "replace failed"),
+            ):
+                status._write_atomic(d, target, b'{"version": 2}\n')
+
+            self.assertEqual(pathlib.Path(target).read_bytes(), original)
+            self.assertEqual([f for f in os.listdir(d) if f.startswith(".status.")], [])
+
+    def test_propagates_original_error_when_cleanup_unlink_also_raises(self):
+        """Propagate the original exception even if cleanup os.unlink raises OSError."""
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "snapshot.json")
+            original = b'{"version": 1}\n'
+            pathlib.Path(target).write_bytes(original)
+            real_unlink = os.unlink
+            created_tmps = []
+
+            def failing_unlink(path):
+                """Record temp path and simulate unlink failure."""
+                created_tmps.append(path)
+                raise OSError("unlink failed")
+
+            with (
+                unittest.mock.patch.object(
+                    status.os, "replace", side_effect=OSError("replace failed")
+                ),
+                unittest.mock.patch.object(
+                    status.os, "unlink", side_effect=failing_unlink
+                ),
+                self.assertRaisesRegex(OSError, "replace failed"),
+            ):
+                status._write_atomic(d, target, b'{"version": 2}\n')
+
+            self.assertEqual(len(created_tmps), 1)
+            self.assertEqual(pathlib.Path(target).read_bytes(), original)
+            real_unlink(created_tmps[0])
+
+
 class TickLifecycle(unittest.TestCase):
     def test_start_tick_uses_default_stage_and_preserves_history(self):
         """Start a tick with default queue stage while keeping last and skips."""
