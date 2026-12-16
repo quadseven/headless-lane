@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import config, prbody, status, tick
+from lane import config, prbody, sandbox, status, tick, tree
 
 VALID_PLAN = {
     "why": "Decompose oversized orchestration functions into focused helpers.",
@@ -78,9 +78,11 @@ class WorkOneHelpers(unittest.TestCase):
             gh.default_branch.return_value = "main"
             gh.token = "tok"
 
-            with unittest.mock.patch.object(tick, "git") as mock_git, \
-                    unittest.mock.patch.object(tick, "tree_copy") as mock_copy, \
-                    unittest.mock.patch.object(tick.subprocess, "run") as mock_run:
+            with (
+                unittest.mock.patch.object(tick, "git") as mock_git,
+                unittest.mock.patch.object(tree, "tree_copy") as mock_copy,
+                unittest.mock.patch.object(tick.subprocess, "run") as mock_run,
+            ):
                 work, agent_dir, base, remote, branch = tick._prepare_workspace(cfg, gh, 21)
 
             self.assertEqual(work, os.path.join(d, "issue-21"))
@@ -145,14 +147,24 @@ class WorkOneHelpers(unittest.TestCase):
             pathlib.Path(snap, "tests/test_a.py").write_bytes(b"pass\n")
 
             plan_text = "Done.\n" + json.dumps(VALID_PLAN)
-            with unittest.mock.patch.object(
-                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
-            ), unittest.mock.patch.object(tick, "prove_red_green") as mock_prove, \
-                    unittest.mock.patch.object(tick, "sync_back") as mock_sync, \
-                    unittest.mock.patch.object(
-                        tick, "changed_files", return_value=["tests/test_a.py", "kitchen/a.py"]
-                    ), unittest.mock.patch.object(tick.report, "send") as send, \
-                    unittest.mock.patch.object(tick.time, "time", return_value=100.0):
+            with (
+                unittest.mock.patch.object(
+                    tree,
+                    "snapshot",
+                    return_value=(["kitchen/a.py", "tests/test_a.py"], []),
+                ),
+                unittest.mock.patch.object(
+                    sandbox, "prove_red_green"
+                ) as mock_prove,
+                unittest.mock.patch.object(tree, "sync_back") as mock_sync,
+                unittest.mock.patch.object(
+                    tick,
+                    "changed_files",
+                    return_value=["tests/test_a.py", "kitchen/a.py"],
+                ),
+                unittest.mock.patch.object(tick.report, "send") as send,
+                unittest.mock.patch.object(tick.time, "time", return_value=100.0),
+            ):
                 body = tick._verify_and_build_pr_body(
                     cfg, 3, work, agent_dir, plan_text, deadline=600.0
                 )
@@ -178,12 +190,19 @@ class WorkOneHelpers(unittest.TestCase):
             pathlib.Path(snap, "tests/test_a.py").write_bytes(b"pass\n")
 
             # 1. Changeset drift
-            with unittest.mock.patch.object(
-                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
-            ), unittest.mock.patch.object(tick, "prove_red_green"), \
-                    unittest.mock.patch.object(tick, "sync_back"), \
-                    unittest.mock.patch.object(tick, "changed_files", return_value=["kitchen/a.py"]), \
-                    unittest.mock.patch.object(tick.report, "send"):
+            with (
+                unittest.mock.patch.object(
+                    tree,
+                    "snapshot",
+                    return_value=(["kitchen/a.py", "tests/test_a.py"], []),
+                ),
+                unittest.mock.patch.object(sandbox, "prove_red_green"),
+                unittest.mock.patch.object(tree, "sync_back"),
+                unittest.mock.patch.object(
+                    tick, "changed_files", return_value=["kitchen/a.py"]
+                ),
+                unittest.mock.patch.object(tick.report, "send"),
+            ):
                 with self.assertRaises(tick.Rejected) as ctx:
                     tick._verify_and_build_pr_body(
                         cfg, 4, work, agent_dir, json.dumps(VALID_PLAN), deadline=600.0
@@ -191,13 +210,21 @@ class WorkOneHelpers(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "changeset_drifted")
 
             # 2. Missing PR plan
-            with unittest.mock.patch.object(
-                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
-            ), unittest.mock.patch.object(tick, "prove_red_green"), \
-                    unittest.mock.patch.object(tick, "sync_back"), \
-                    unittest.mock.patch.object(
-                        tick, "changed_files", return_value=["kitchen/a.py", "tests/test_a.py"]
-                    ), unittest.mock.patch.object(tick.report, "send"):
+            with (
+                unittest.mock.patch.object(
+                    tree,
+                    "snapshot",
+                    return_value=(["kitchen/a.py", "tests/test_a.py"], []),
+                ),
+                unittest.mock.patch.object(sandbox, "prove_red_green"),
+                unittest.mock.patch.object(tree, "sync_back"),
+                unittest.mock.patch.object(
+                    tick,
+                    "changed_files",
+                    return_value=["kitchen/a.py", "tests/test_a.py"],
+                ),
+                unittest.mock.patch.object(tick.report, "send"),
+            ):
                 with self.assertRaises(tick.Rejected) as ctx:
                     tick._verify_and_build_pr_body(
                         cfg, 4, work, agent_dir, "no json here", deadline=600.0
@@ -206,13 +233,21 @@ class WorkOneHelpers(unittest.TestCase):
 
             # 3. Secret in changed file
             pathlib.Path(snap, "kitchen/a.py").write_bytes(b"tok = 'sk-ant-1234567890'\n")
-            with unittest.mock.patch.object(
-                tick, "snapshot", return_value=(["kitchen/a.py", "tests/test_a.py"], [])
-            ), unittest.mock.patch.object(tick, "prove_red_green"), \
-                    unittest.mock.patch.object(tick, "sync_back"), \
-                    unittest.mock.patch.object(
-                        tick, "changed_files", return_value=["kitchen/a.py", "tests/test_a.py"]
-                    ), unittest.mock.patch.object(tick.report, "send"):
+            with (
+                unittest.mock.patch.object(
+                    tree,
+                    "snapshot",
+                    return_value=(["kitchen/a.py", "tests/test_a.py"], []),
+                ),
+                unittest.mock.patch.object(sandbox, "prove_red_green"),
+                unittest.mock.patch.object(tree, "sync_back"),
+                unittest.mock.patch.object(
+                    tick,
+                    "changed_files",
+                    return_value=["kitchen/a.py", "tests/test_a.py"],
+                ),
+                unittest.mock.patch.object(tick.report, "send"),
+            ):
                 with self.assertRaises(tick.Rejected) as ctx:
                     tick._verify_and_build_pr_body(
                         cfg, 4, work, agent_dir, json.dumps(VALID_PLAN), deadline=600.0
@@ -322,7 +357,7 @@ class WorkOneHelpers(unittest.TestCase):
             err = RuntimeError("snapshot failed")
 
             with (
-                unittest.mock.patch.object(tick, "snapshot", side_effect=err),
+                unittest.mock.patch.object(tree, "snapshot", side_effect=err),
                 self.assertRaises(RuntimeError) as ctx,
             ):
                 tick._verify_and_build_pr_body(
@@ -355,7 +390,7 @@ class WorkOneHelpers(unittest.TestCase):
 
             with (
                 unittest.mock.patch.object(tick, "git", side_effect=fake_git),
-                unittest.mock.patch.object(tick, "tree_copy", side_effect=fake_copy),
+                unittest.mock.patch.object(tree, "tree_copy", side_effect=fake_copy),
                 unittest.mock.patch.object(
                     tick.subprocess, "run", side_effect=err
                 ),
@@ -447,11 +482,11 @@ class WorkOneHelpers(unittest.TestCase):
                     unittest.mock.patch.object(
                         tick, "_run_agent_phase", **patches["_run_agent_phase"]
                     ),
-                    unittest.mock.patch.object(tick, "snapshot", **patches["snapshot"]),
+                    unittest.mock.patch.object(tree, "snapshot", **patches["snapshot"]),
                     unittest.mock.patch.object(
-                        tick, "prove_red_green", **patches["prove_red_green"]
+                        sandbox, "prove_red_green", **patches["prove_red_green"]
                     ),
-                    unittest.mock.patch.object(tick, "sync_back"),
+                    unittest.mock.patch.object(tree, "sync_back"),
                     unittest.mock.patch.object(
                         tick, "changed_files", return_value=changed
                     ),

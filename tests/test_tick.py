@@ -11,7 +11,7 @@ import time
 import unittest
 import unittest.mock
 
-from lane import config, prbody, report, status, tick
+from lane import config, prbody, report, sandbox, status, tick
 
 PLAN = {
     "why": "double(x) added an extra 1 to every result.",
@@ -91,7 +91,9 @@ class RunAgentTests(unittest.TestCase):
                 unittest.mock.patch.object(tick, "rebuild_agent_home") as rebuild,
                 unittest.mock.patch.object(tick, "keep_refreshed_login") as keep_login,
                 unittest.mock.patch.object(tick, "wipe_agent_home") as wipe,
-                unittest.mock.patch.object(tick, "as_agent", return_value=completed) as run_as,
+                unittest.mock.patch.object(
+                    sandbox, "as_agent", return_value=completed
+                ) as run_as,
             ):
                 result = tick.run_agent(cfg, agent_dir, issue, timeout=60)
 
@@ -116,7 +118,9 @@ class RunAgentTests(unittest.TestCase):
                     completed = subprocess.CompletedProcess(
                         args=["claude"], returncode=0, stdout=raw, stderr=""
                     )
-                    with unittest.mock.patch.object(tick, "as_agent", return_value=completed):
+                    with unittest.mock.patch.object(
+                        sandbox, "as_agent", return_value=completed
+                    ):
                         self.assertEqual(tick.run_agent(cfg, d, issue, timeout=30), raw)
 
     def test_raises_rejected_on_nonzero_exit(self):
@@ -128,7 +132,9 @@ class RunAgentTests(unittest.TestCase):
             )
             stderr = io.StringIO()
             with (
-                unittest.mock.patch.object(tick, "as_agent", return_value=completed),
+                unittest.mock.patch.object(
+                    sandbox, "as_agent", return_value=completed
+                ),
                 unittest.mock.patch.object(tick.sys, "stderr", stderr),
                 self.assertRaises(tick.Rejected) as ctx,
             ):

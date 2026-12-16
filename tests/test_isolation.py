@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import config, sprite, tick
+from lane import config, sandbox, sprite, tick, tree
 
 
 def _make_cfg(tmpdir: str, **overrides) -> config.Config:
@@ -52,7 +52,7 @@ def _login_bytes(
 
 
 class AsAgentTests(unittest.TestCase):
-    """Tests for privilege drop, namespace flags, and cleanup in lane.tick.as_agent."""
+    """Tests for privilege drop, namespace flags, and cleanup in lane.sandbox."""
 
     def test_rejects_non_root_when_agent_user_configured(self):
         """as_agent rejects non-root execution with agent_user_requires_root."""
@@ -61,15 +61,15 @@ class AsAgentTests(unittest.TestCase):
             cwd = os.path.join(tmp, "repo")
             fake_home = os.path.join(tmp, "agent-home")
             with (
-                unittest.mock.patch.object(tick.os, "geteuid", return_value=1000),
+                unittest.mock.patch.object(sandbox.os, "geteuid", return_value=1000),
                 unittest.mock.patch.object(
-                    tick.os.path, "expanduser", return_value=fake_home
+                    sandbox.os.path, "expanduser", return_value=fake_home
                 ) as expand,
-                unittest.mock.patch.object(tick.subprocess, "run") as mock_run,
-                unittest.mock.patch.object(tick, "reap_agent") as mock_reap,
+                unittest.mock.patch.object(sandbox.subprocess, "run") as mock_run,
+                unittest.mock.patch.object(sandbox, "reap_agent") as mock_reap,
                 self.assertRaises(tick.Rejected) as ctx,
             ):
-                tick.as_agent(cfg, "echo ok", cwd, timeout=30)
+                sandbox.as_agent(cfg, "echo ok", cwd, timeout=30)
 
             self.assertEqual(ctx.exception.code, "agent_user_requires_root")
             expand.assert_called_once_with("~lane-agent")
@@ -86,17 +86,19 @@ class AsAgentTests(unittest.TestCase):
                 args=["sudo"], returncode=0, stdout="ok", stderr=""
             )
             with (
-                unittest.mock.patch.object(tick.os, "geteuid", return_value=0),
+                unittest.mock.patch.object(sandbox.os, "geteuid", return_value=0),
                 unittest.mock.patch.object(
-                    tick.os.path, "expanduser", return_value=fake_home
+                    sandbox.os.path, "expanduser", return_value=fake_home
                 ),
-                unittest.mock.patch.object(tick.os.path, "exists", return_value=False),
                 unittest.mock.patch.object(
-                    tick.subprocess, "run", return_value=completed
+                    sandbox.os.path, "exists", return_value=False
+                ),
+                unittest.mock.patch.object(
+                    sandbox.subprocess, "run", return_value=completed
                 ) as mock_run,
-                unittest.mock.patch.object(tick, "reap_agent") as mock_reap,
+                unittest.mock.patch.object(sandbox, "reap_agent") as mock_reap,
             ):
-                res = tick.as_agent(
+                res = sandbox.as_agent(
                     cfg, "echo hi", cwd, timeout=45, stdin="prompt", offline=False
                 )
 
@@ -136,17 +138,19 @@ class AsAgentTests(unittest.TestCase):
                 args=["unshare"], returncode=0, stdout="", stderr=""
             )
             with (
-                unittest.mock.patch.object(tick.os, "geteuid", return_value=0),
+                unittest.mock.patch.object(sandbox.os, "geteuid", return_value=0),
                 unittest.mock.patch.object(
-                    tick.os.path, "expanduser", return_value=fake_home
+                    sandbox.os.path, "expanduser", return_value=fake_home
                 ),
-                unittest.mock.patch.object(tick.os.path, "exists", return_value=False),
                 unittest.mock.patch.object(
-                    tick.subprocess, "run", return_value=completed
+                    sandbox.os.path, "exists", return_value=False
+                ),
+                unittest.mock.patch.object(
+                    sandbox.subprocess, "run", return_value=completed
                 ) as mock_run,
-                unittest.mock.patch.object(tick, "reap_agent") as mock_reap,
+                unittest.mock.patch.object(sandbox, "reap_agent") as mock_reap,
             ):
-                tick.as_agent(cfg, "python3 -V", tmp, timeout=20, offline=True)
+                sandbox.as_agent(cfg, "python3 -V", tmp, timeout=20, offline=True)
 
             cmd = mock_run.call_args.args[0]
             self.assertEqual(cmd[:3], ["unshare", "--net", "sudo"])
@@ -161,21 +165,21 @@ class AsAgentTests(unittest.TestCase):
                 args=["unshare"], returncode=0, stdout="", stderr=""
             )
             with (
-                unittest.mock.patch.object(tick.os, "geteuid", return_value=0),
+                unittest.mock.patch.object(sandbox.os, "geteuid", return_value=0),
                 unittest.mock.patch.object(
-                    tick.os.path, "expanduser", return_value=fake_home
+                    sandbox.os.path, "expanduser", return_value=fake_home
                 ),
                 unittest.mock.patch.object(
-                    tick.os.path,
+                    sandbox.os.path,
                     "exists",
                     side_effect=lambda path: path == sprite.SOCK,
                 ) as mock_exists,
                 unittest.mock.patch.object(
-                    tick.subprocess, "run", return_value=completed
+                    sandbox.subprocess, "run", return_value=completed
                 ) as mock_run,
-                unittest.mock.patch.object(tick, "reap_agent") as mock_reap,
+                unittest.mock.patch.object(sandbox, "reap_agent") as mock_reap,
             ):
-                tick.as_agent(cfg, "python3 -V", tmp, timeout=20, offline=True)
+                sandbox.as_agent(cfg, "python3 -V", tmp, timeout=20, offline=True)
 
             mock_exists.assert_called_once_with(sprite.SOCK)
             cmd = mock_run.call_args.args[0]
@@ -201,36 +205,38 @@ class AsAgentTests(unittest.TestCase):
             cfg = _make_cfg(tmp)
             fake_home = os.path.join(tmp, "agent-home")
             with (
-                unittest.mock.patch.object(tick.os, "geteuid", return_value=0),
+                unittest.mock.patch.object(sandbox.os, "geteuid", return_value=0),
                 unittest.mock.patch.object(
-                    tick.os.path, "expanduser", return_value=fake_home
+                    sandbox.os.path, "expanduser", return_value=fake_home
                 ),
-                unittest.mock.patch.object(tick.os.path, "exists", return_value=False),
                 unittest.mock.patch.object(
-                    tick.subprocess,
+                    sandbox.os.path, "exists", return_value=False
+                ),
+                unittest.mock.patch.object(
+                    sandbox.subprocess,
                     "run",
                     side_effect=subprocess.TimeoutExpired(["sudo"], 5),
                 ),
-                unittest.mock.patch.object(tick, "reap_agent") as mock_reap,
+                unittest.mock.patch.object(sandbox, "reap_agent") as mock_reap,
                 self.assertRaises(subprocess.TimeoutExpired),
             ):
-                tick.as_agent(cfg, "sleep 10", tmp, timeout=5)
+                sandbox.as_agent(cfg, "sleep 10", tmp, timeout=5)
 
             mock_reap.assert_called_once_with(cfg)
 
 
 class ReapAgentTests(unittest.TestCase):
-    """Tests for process reaping loops and failure handling in lane.tick.reap_agent."""
+    """Tests for process reaping loops and failure handling in lane.sandbox."""
 
     def test_noop_when_agent_user_empty(self):
         """reap_agent returns immediately when agent_user is unset."""
         with tempfile.TemporaryDirectory() as tmp:
             cfg = _make_cfg(tmp, LANE_AGENT_USER="")
             with (
-                unittest.mock.patch.object(tick.subprocess, "run") as mock_run,
-                unittest.mock.patch.object(tick.time, "sleep") as mock_sleep,
+                unittest.mock.patch.object(sandbox.subprocess, "run") as mock_run,
+                unittest.mock.patch.object(sandbox.time, "sleep") as mock_sleep,
             ):
-                tick.reap_agent(cfg)
+                sandbox.reap_agent(cfg)
             mock_run.assert_not_called()
             mock_sleep.assert_not_called()
 
@@ -244,11 +250,11 @@ class ReapAgentTests(unittest.TestCase):
             ]
             with (
                 unittest.mock.patch.object(
-                    tick.subprocess, "run", side_effect=results
+                    sandbox.subprocess, "run", side_effect=results
                 ) as mock_run,
-                unittest.mock.patch.object(tick.time, "sleep") as mock_sleep,
+                unittest.mock.patch.object(sandbox.time, "sleep") as mock_sleep,
             ):
-                tick.reap_agent(cfg)
+                sandbox.reap_agent(cfg)
 
             self.assertEqual(
                 mock_run.call_args_list,
@@ -283,11 +289,11 @@ class ReapAgentTests(unittest.TestCase):
             ]
             with (
                 unittest.mock.patch.object(
-                    tick.subprocess, "run", side_effect=results
+                    sandbox.subprocess, "run", side_effect=results
                 ) as mock_run,
-                unittest.mock.patch.object(tick.time, "sleep") as mock_sleep,
+                unittest.mock.patch.object(sandbox.time, "sleep") as mock_sleep,
             ):
-                tick.reap_agent(cfg)
+                sandbox.reap_agent(cfg)
 
             self.assertEqual(mock_run.call_count, 6)
             self.assertEqual(
@@ -302,12 +308,12 @@ class ReapAgentTests(unittest.TestCase):
             still_alive = subprocess.CompletedProcess(["cmd"], returncode=0)
             with (
                 unittest.mock.patch.object(
-                    tick.subprocess, "run", return_value=still_alive
+                    sandbox.subprocess, "run", return_value=still_alive
                 ) as mock_run,
-                unittest.mock.patch.object(tick.time, "sleep") as mock_sleep,
+                unittest.mock.patch.object(sandbox.time, "sleep") as mock_sleep,
                 self.assertRaises(tick.Rejected) as ctx,
             ):
-                tick.reap_agent(cfg)
+                sandbox.reap_agent(cfg)
 
             self.assertEqual(ctx.exception.code, "agent_processes_stuck")
             self.assertEqual(mock_run.call_count, 100)
@@ -329,11 +335,11 @@ class OwnershipTransferTests(unittest.TestCase):
             pathlib.Path(agent_dir, "a.txt").write_bytes(b"new\n")
 
             with (
-                unittest.mock.patch.object(tick.os, "geteuid", return_value=0),
-                unittest.mock.patch.object(tick.subprocess, "run") as mock_run,
-                unittest.mock.patch.object(tick, "git", return_value="a.txt\0"),
+                unittest.mock.patch.object(tree.os, "geteuid", return_value=0),
+                unittest.mock.patch.object(tree.subprocess, "run") as mock_run,
+                unittest.mock.patch.object(tree, "git", return_value="a.txt\0"),
             ):
-                changed, deleted = tick.snapshot(agent_dir, work, snap)
+                changed, deleted = tree.snapshot(agent_dir, work, snap)
 
             mock_run.assert_called_once_with(
                 ["chown", "-R", "-h", "0:0", agent_dir], check=True
@@ -386,13 +392,13 @@ class OwnershipTransferTests(unittest.TestCase):
 
             with (
                 unittest.mock.patch.object(
-                    tick.subprocess, "run", side_effect=fake_run
+                    sandbox.subprocess, "run", side_effect=fake_run
                 ),
                 unittest.mock.patch.object(
-                    tick, "as_agent", side_effect=fake_as_agent
+                    sandbox, "as_agent", side_effect=fake_as_agent
                 ),
             ):
-                tick.prove_red_green(
+                sandbox.prove_red_green(
                     cfg,
                     work,
                     snap,
