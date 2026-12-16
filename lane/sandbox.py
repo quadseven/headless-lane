@@ -170,6 +170,25 @@ def reap_agent(cfg):
 # -- red/green proof orchestration --------------------------------------------
 
 
+def _run_check_phase(cfg, work, snap, files, gone, timeout, run_as):
+    """Run one check phase in a fresh opaque throwaway copy of the repo."""
+    check_dir = os.path.join(cfg.sandbox, f"check-{secrets.token_hex(12)}")
+    tree.tree_copy(work, check_dir)
+    try:
+        tree.apply_changes(snap, check_dir, files, gone)
+        if cfg.agent_user:
+            chown_cmd = ["chown", "-R", cfg.agent_user, check_dir]
+            subprocess.run(chown_cmd, check=True)  # noqa: S603, RUF100
+        check = (
+            "export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 "
+            "PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1; "
+            + cfg.check_cmd
+        )
+        return run_as(cfg, check, check_dir, timeout, offline=True)
+    finally:
+        shutil.rmtree(check_dir, ignore_errors=True)
+
+
 def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout, *, runner=None):
     """The new tests must fail on the base tree and the whole check must pass after.
 
@@ -186,27 +205,10 @@ def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout, *, runner
 
     run_as = as_agent if runner is None else runner
 
-    def run_in(files, gone):
-        check_dir = os.path.join(cfg.sandbox, f"check-{secrets.token_hex(12)}")
-        tree.tree_copy(work, check_dir)
-        try:
-            tree.apply_changes(snap, check_dir, files, gone)
-            if cfg.agent_user:
-                chown_cmd = ["chown", "-R", cfg.agent_user, check_dir]
-                subprocess.run(chown_cmd, check=True)  # noqa: S603, RUF100
-            check = (
-                "export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 "
-                "PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1; "
-                + cfg.check_cmd
-            )
-            return run_as(cfg, check, check_dir, timeout, offline=True)
-        finally:
-            shutil.rmtree(check_dir, ignore_errors=True)
-
-    red = run_in(red_changed, red_deleted)
+    red = _run_check_phase(cfg, work, snap, red_changed, red_deleted, timeout, run_as)
     red_res = parse_unittest_result(red.stderr)
     _validate_red_result(red, red_res)
 
-    green = run_in(changed, deleted)
+    green = _run_check_phase(cfg, work, snap, changed, deleted, timeout, run_as)
     green_res = parse_unittest_result(green.stderr)
     _validate_green_result(green, green_res, red_res)

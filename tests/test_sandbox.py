@@ -322,6 +322,163 @@ class AsAgentAndReapTests(unittest.TestCase):
             self.assertEqual(sleep_mock.call_count, sandbox._REAP_MAX_ATTEMPTS)
 
 
+class RunCheckPhaseTests(unittest.TestCase):
+    """Verify _run_check_phase isolation, chown, command assembly, and cleanup."""
+
+    _ENV_PREFIX = (
+        "export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 "
+        "PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1; "
+    )
+
+    def test_happy_path_without_agent_user(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            snap = os.path.join(d, "snap")
+            sbx = os.path.join(d, "sandbox")
+            os.makedirs(sbx)
+            _init_repo(
+                work,
+                {"pkg/a.py": "value = 1\n", "pkg/obsolete.py": "old = True\n"},
+            )
+            os.makedirs(os.path.join(snap, "pkg"))
+            pathlib.Path(snap, "pkg/a.py").write_text("value = 2\n", encoding="utf-8")
+            cfg = _make_cfg(sbx, agent_user="", check_cmd="python3 -m unittest")
+            expected = _proc(returncode=0, stdout="ok\n")
+            observed = {}
+
+            def fake_run_as(run_cfg, shell_cmd, cwd, timeout, offline=False):
+                observed["args"] = (run_cfg, shell_cmd, cwd, timeout, offline)
+                observed["pkg_a"] = pathlib.Path(cwd, "pkg/a.py").read_text(
+                    encoding="utf-8"
+                )
+                observed["obsolete_exists"] = os.path.exists(
+                    os.path.join(cwd, "pkg/obsolete.py")
+                )
+                return expected
+
+            with mock.patch.object(sandbox.subprocess, "run") as run_mock:
+                result = sandbox._run_check_phase(
+                    cfg,
+                    work,
+                    snap,
+                    ["pkg/a.py"],
+                    ["pkg/obsolete.py"],
+                    45,
+                    fake_run_as,
+                )
+
+            self.assertIs(result, expected)
+            run_mock.assert_not_called()
+            run_cfg, shell_cmd, check_dir, timeout, offline = observed["args"]
+            self.assertIs(run_cfg, cfg)
+            self.assertEqual(shell_cmd, self._ENV_PREFIX + cfg.check_cmd)
+            self.assertEqual(os.path.dirname(check_dir), sbx)
+            self.assertRegex(os.path.basename(check_dir), r"^check-[0-9a-f]{24}$")
+            self.assertEqual(timeout, 45)
+            self.assertTrue(offline)
+            self.assertEqual(observed["pkg_a"], "value = 2\n")
+            self.assertFalse(observed["obsolete_exists"])
+            self.assertFalse(os.path.exists(check_dir))
+
+    def test_agent_user_chowns_check_dir_before_running_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            snap = os.path.join(d, "snap")
+            sbx = os.path.join(d, "sandbox")
+            os.makedirs(sbx)
+            _init_repo(work, {"pkg/a.py": "value = 1\n"})
+            os.makedirs(os.path.join(snap, "pkg"))
+            pathlib.Path(snap, "pkg/a.py").write_text("value = 2\n", encoding="utf-8")
+            cfg = _make_cfg(sbx, agent_user="lane-agent")
+            events = []
+            real_apply = sandbox.tree.apply_changes
+
+            def spy_apply(src, dst, files, gone):
+                events.append(("apply", dst))
+                return real_apply(src, dst, files, gone)
+
+            def spy_chown(cmd, *, check=False):
+                events.append(("chown", cmd, check))
+                return _proc(0)
+
+            def fake_run_as(run_cfg, shell_cmd, cwd, timeout, offline=False):
+                events.append(("run_as", cwd, offline))
+                return _proc(0)
+
+            with (
+                mock.patch.object(sandbox.tree, "apply_changes", side_effect=spy_apply),
+                mock.patch.object(sandbox.subprocess, "run", side_effect=spy_chown),
+            ):
+                sandbox._run_check_phase(
+                    cfg, work, snap, ["pkg/a.py"], [], 30, fake_run_as
+                )
+
+            self.assertEqual(
+                [event[0] for event in events], ["apply", "chown", "run_as"]
+            )
+            check_dir = events[0][1]
+            self.assertEqual(
+                events[1],
+                ("chown", ["chown", "-R", "lane-agent", check_dir], True),
+            )
+            self.assertEqual(events[2], ("run_as", check_dir, True))
+            self.assertFalse(os.path.exists(check_dir))
+
+    def test_cleans_up_check_dir_when_apply_changes_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            snap = os.path.join(d, "snap")
+            sbx = os.path.join(d, "sandbox")
+            os.makedirs(sbx)
+            os.makedirs(snap)
+            _init_repo(work, {"pkg/a.py": "value = 1\n"})
+            cfg = _make_cfg(sbx, agent_user="")
+            seen_dirs = []
+            run_as = mock.Mock()
+
+            def boom(src, dst, files, gone):
+                seen_dirs.append((dst, os.path.isdir(dst)))
+                raise RuntimeError("apply failed")
+
+            with (
+                mock.patch.object(sandbox.tree, "apply_changes", side_effect=boom),
+                self.assertRaisesRegex(RuntimeError, "apply failed"),
+            ):
+                sandbox._run_check_phase(cfg, work, snap, ["pkg/a.py"], [], 30, run_as)
+
+            self.assertEqual(len(seen_dirs), 1)
+            check_dir, existed_during_call = seen_dirs[0]
+            self.assertTrue(existed_during_call)
+            self.assertFalse(os.path.exists(check_dir))
+            run_as.assert_not_called()
+
+    def test_cleans_up_check_dir_when_run_as_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            snap = os.path.join(d, "snap")
+            sbx = os.path.join(d, "sandbox")
+            os.makedirs(sbx)
+            os.makedirs(os.path.join(snap, "pkg"))
+            _init_repo(work, {"pkg/a.py": "value = 1\n"})
+            pathlib.Path(snap, "pkg/a.py").write_text("value = 2\n", encoding="utf-8")
+            cfg = _make_cfg(sbx, agent_user="")
+            seen_dirs = []
+
+            def failing_run_as(run_cfg, shell_cmd, cwd, timeout, offline=False):
+                seen_dirs.append((cwd, os.path.isdir(cwd)))
+                raise RuntimeError("runner failed")
+
+            with self.assertRaisesRegex(RuntimeError, "runner failed"):
+                sandbox._run_check_phase(
+                    cfg, work, snap, ["pkg/a.py"], [], 30, failing_run_as
+                )
+
+            self.assertEqual(len(seen_dirs), 1)
+            check_dir, existed_during_call = seen_dirs[0]
+            self.assertTrue(existed_during_call)
+            self.assertFalse(os.path.exists(check_dir))
+
+
 class ProveRedGreenTests(unittest.TestCase):
     """Verify prove_red_green phase orchestration and cleanup."""
 
