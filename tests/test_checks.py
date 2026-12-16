@@ -209,6 +209,47 @@ class ParseUnittestResultTests(unittest.TestCase):
             with self.subTest(stderr=stderr):
                 self.assertIsNone(checks.parse_unittest_result(stderr))
 
+    def test_parse_unittest_result_handles_spacing_and_malformed_footers(self):
+        bar = "-" * 70
+        spaced = f"{bar}\nRan 5 tests in 0.012s\n\nFAILED (failures=1, errors=2, skipped=1)\n"
+        self.assertEqual(
+            checks.parse_unittest_result(spaced),
+            {
+                "ran": 5,
+                "status": "FAILED",
+                "failures": 1,
+                "errors": 2,
+                "skipped": 1,
+                "expected_failures": 0,
+                "unexpected_successes": 0,
+            },
+        )
+        compact = (
+            f"{bar}\nRan 4 tests in 0.005s\n\n"
+            "OK (skipped=1,expected failures=2,unexpected successes=1)\n"
+        )
+        self.assertEqual(
+            checks.parse_unittest_result(compact),
+            {
+                "ran": 4,
+                "status": "OK",
+                "failures": 0,
+                "errors": 0,
+                "skipped": 1,
+                "expected_failures": 2,
+                "unexpected_successes": 1,
+            },
+        )
+        for bad in (
+            "",
+            "no summary footer here\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (unknown=1)\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (failures=two)\n",
+            f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (failures=1, )\n",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(checks.parse_unittest_result(bad))
+
 
 class ValidateRedResultTests(unittest.TestCase):
     """Verify red-phase validation rules."""
@@ -293,13 +334,15 @@ class ValidateGreenResultTests(unittest.TestCase):
     def test_rejects_nonzero_returncode_and_logs_tail_to_stderr(self):
         buf = io.StringIO()
         long_output = "A" * 1600 + "TAIL_MARKER"
-        with unittest.mock.patch.object(checks.sys, "stderr", buf):
-            with self.assertRaises(errors.Rejected) as ctx:
-                checks._validate_green_result(
-                    _proc(returncode=1, stdout=long_output, stderr=""),
-                    None,
-                    self.red_res,
-                )
+        with (
+            unittest.mock.patch.object(checks.sys, "stderr", buf),
+            self.assertRaises(errors.Rejected) as ctx,
+        ):
+            checks._validate_green_result(
+                _proc(returncode=1, stdout=long_output, stderr=""),
+                None,
+                self.red_res,
+            )
         self.assertEqual(ctx.exception.code, "checks_failed")
         logged = buf.getvalue()
         self.assertIn("TAIL_MARKER", logged)
@@ -307,39 +350,45 @@ class ValidateGreenResultTests(unittest.TestCase):
 
     def test_rejects_unparseable_summary_and_logs_stderr(self):
         buf = io.StringIO()
-        with unittest.mock.patch.object(checks.sys, "stderr", buf):
-            with self.assertRaises(errors.Rejected) as ctx:
-                checks._validate_green_result(
-                    _proc(returncode=0, stderr="unparseable output"),
-                    None,
-                    self.red_res,
-                )
+        with (
+            unittest.mock.patch.object(checks.sys, "stderr", buf),
+            self.assertRaises(errors.Rejected) as ctx,
+        ):
+            checks._validate_green_result(
+                _proc(returncode=0, stderr="unparseable output"),
+                None,
+                self.red_res,
+            )
         self.assertEqual(ctx.exception.code, "green_check_invalid")
         self.assertIn("unparseable output", buf.getvalue())
 
     def test_rejects_zero_tests_ran_and_logs_stderr(self):
         buf = io.StringIO()
         green_res = checks.parse_unittest_result(_summary(0, "NO TESTS RAN"))
-        with unittest.mock.patch.object(checks.sys, "stderr", buf):
-            with self.assertRaises(errors.Rejected) as ctx:
-                checks._validate_green_result(
-                    _proc(returncode=0, stderr="NO TESTS RAN"),
-                    green_res,
-                    self.red_res,
-                )
+        with (
+            unittest.mock.patch.object(checks.sys, "stderr", buf),
+            self.assertRaises(errors.Rejected) as ctx,
+        ):
+            checks._validate_green_result(
+                _proc(returncode=0, stderr="NO TESTS RAN"),
+                green_res,
+                self.red_res,
+            )
         self.assertEqual(ctx.exception.code, "green_check_invalid")
         self.assertIn("NO TESTS RAN", buf.getvalue())
 
     def test_rejects_non_ok_status_and_logs_stderr(self):
         buf = io.StringIO()
         green_res = checks.parse_unittest_result(_summary(3, "FAILED", "failures=1"))
-        with unittest.mock.patch.object(checks.sys, "stderr", buf):
-            with self.assertRaises(errors.Rejected) as ctx:
-                checks._validate_green_result(
-                    _proc(returncode=0, stderr="FAILED"),
-                    green_res,
-                    self.red_res,
-                )
+        with (
+            unittest.mock.patch.object(checks.sys, "stderr", buf),
+            self.assertRaises(errors.Rejected) as ctx,
+        ):
+            checks._validate_green_result(
+                _proc(returncode=0, stderr="FAILED"),
+                green_res,
+                self.red_res,
+            )
         self.assertEqual(ctx.exception.code, "green_check_invalid")
         self.assertIn("FAILED", buf.getvalue())
 
