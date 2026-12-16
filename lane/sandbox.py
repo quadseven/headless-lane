@@ -134,6 +134,31 @@ def _format_reap_detail(pkill_res, probe_res, timed_out):
     return "; ".join(parts)
 
 
+def _reap_attempt(
+    pkill_cmd: list[str],
+    pgrep_cmd: list[str],
+    last_kill=None,
+    last_probe=None,
+):
+    """Run one kill-and-probe pass and report whether all processes exited."""
+    try:
+        last_kill = subprocess.run(  # noqa: S603, RUF100
+            pkill_cmd,
+            check=False,
+            capture_output=True,
+            timeout=_REAP_CMD_TIMEOUT,
+        )
+        last_probe = subprocess.run(  # noqa: S603, RUF100
+            pgrep_cmd,
+            check=False,
+            capture_output=True,
+            timeout=_REAP_CMD_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return False, last_kill, last_probe, True
+    return last_probe.returncode != 0, last_kill, last_probe, False
+
+
 def reap_agent(cfg):
     """Nothing the agent started may outlive its turn: kill until none remain."""
     if not cfg.agent_user:
@@ -144,25 +169,10 @@ def reap_agent(cfg):
     last_probe = None
     last_timed_out = False
     for _ in range(_REAP_MAX_ATTEMPTS):
-        try:
-            last_kill = subprocess.run(  # noqa: S603, RUF100
-                pkill_cmd,
-                check=False,
-                capture_output=True,
-                timeout=_REAP_CMD_TIMEOUT,
-            )
-            last_probe = subprocess.run(  # noqa: S603, RUF100
-                pgrep_cmd,
-                check=False,
-                capture_output=True,
-                timeout=_REAP_CMD_TIMEOUT,
-            )
-            last_timed_out = False
-        except subprocess.TimeoutExpired:
-            last_timed_out = True
-            time.sleep(_REAP_POLL_INTERVAL)
-            continue
-        if last_probe.returncode != 0:
+        reaped, last_kill, last_probe, last_timed_out = _reap_attempt(
+            pkill_cmd, pgrep_cmd, last_kill, last_probe
+        )
+        if reaped:
             return
         time.sleep(_REAP_POLL_INTERVAL)
     detail = _format_reap_detail(last_kill, last_probe, last_timed_out)

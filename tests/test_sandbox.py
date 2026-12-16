@@ -487,6 +487,124 @@ class AsAgentAndReapTests(unittest.TestCase):
             self.assertEqual(sleep_mock.call_count, sandbox._REAP_MAX_ATTEMPTS)
 
 
+class ReapAttemptTests(unittest.TestCase):
+    """Verify _reap_attempt single kill-and-probe outcomes and timeout state."""
+
+    def setUp(self):
+        self.pkill_cmd = ["pkill", "-KILL", "-u", "lane-agent"]
+        self.pgrep_cmd = ["pgrep", "-u", "lane-agent"]
+
+    def test_pgrep_nonzero_reports_reaped(self):
+        """Return reaped=True with captured results when pgrep exits non-zero."""
+        kill_res = _proc(0)
+        probe_res = _proc(1)
+        with mock.patch.object(
+            sandbox.subprocess, "run", side_effect=[kill_res, probe_res]
+        ) as run_mock:
+            result = sandbox._reap_attempt(self.pkill_cmd, self.pgrep_cmd)
+
+        self.assertEqual(result, (True, kill_res, probe_res, False))
+        self.assertIs(result[1], kill_res)
+        self.assertIs(result[2], probe_res)
+        self.assertEqual(
+            run_mock.call_args_list,
+            [
+                mock.call(
+                    self.pkill_cmd,
+                    check=False,
+                    capture_output=True,
+                    timeout=sandbox._REAP_CMD_TIMEOUT,
+                ),
+                mock.call(
+                    self.pgrep_cmd,
+                    check=False,
+                    capture_output=True,
+                    timeout=sandbox._REAP_CMD_TIMEOUT,
+                ),
+            ],
+        )
+
+    def test_pgrep_zero_reports_not_reaped(self):
+        """Return reaped=False with captured results when pgrep finds processes."""
+        kill_res = _proc(0)
+        probe_res = _proc(0)
+        with mock.patch.object(
+            sandbox.subprocess, "run", side_effect=[kill_res, probe_res]
+        ) as run_mock:
+            result = sandbox._reap_attempt(self.pkill_cmd, self.pgrep_cmd)
+
+        self.assertEqual(result, (False, kill_res, probe_res, False))
+        self.assertIs(result[1], kill_res)
+        self.assertIs(result[2], probe_res)
+        self.assertEqual(run_mock.call_count, 2)
+
+    def test_pkill_timeout_preserves_previous_results_without_calling_pgrep(self):
+        """Return timed_out=True with prior results and skip pgrep on pkill timeout."""
+        prev_kill = _proc(1, stderr=b"prior pkill stderr\n")
+        prev_probe = _proc(0, stderr=b"prior pgrep stderr\n")
+        timeout_err = subprocess.TimeoutExpired(
+            cmd=self.pkill_cmd, timeout=sandbox._REAP_CMD_TIMEOUT
+        )
+        with mock.patch.object(
+            sandbox.subprocess, "run", side_effect=timeout_err
+        ) as run_mock:
+            result = sandbox._reap_attempt(
+                self.pkill_cmd,
+                self.pgrep_cmd,
+                last_kill=prev_kill,
+                last_probe=prev_probe,
+            )
+
+        self.assertEqual(result, (False, prev_kill, prev_probe, True))
+        self.assertIs(result[1], prev_kill)
+        self.assertIs(result[2], prev_probe)
+        run_mock.assert_called_once_with(
+            self.pkill_cmd,
+            check=False,
+            capture_output=True,
+            timeout=sandbox._REAP_CMD_TIMEOUT,
+        )
+
+    def test_pgrep_timeout_preserves_new_kill_and_previous_probe(self):
+        """Keep the fresh pkill result and prior probe result when pgrep times out."""
+        prev_kill = _proc(1, stderr=b"old pkill\n")
+        prev_probe = _proc(0, stderr=b"old pgrep\n")
+        new_kill = _proc(0, stderr=b"new pkill\n")
+        timeout_err = subprocess.TimeoutExpired(
+            cmd=self.pgrep_cmd, timeout=sandbox._REAP_CMD_TIMEOUT
+        )
+        with mock.patch.object(
+            sandbox.subprocess, "run", side_effect=[new_kill, timeout_err]
+        ) as run_mock:
+            result = sandbox._reap_attempt(
+                self.pkill_cmd,
+                self.pgrep_cmd,
+                last_kill=prev_kill,
+                last_probe=prev_probe,
+            )
+
+        self.assertEqual(result, (False, new_kill, prev_probe, True))
+        self.assertIs(result[1], new_kill)
+        self.assertIs(result[2], prev_probe)
+        self.assertEqual(
+            run_mock.call_args_list,
+            [
+                mock.call(
+                    self.pkill_cmd,
+                    check=False,
+                    capture_output=True,
+                    timeout=sandbox._REAP_CMD_TIMEOUT,
+                ),
+                mock.call(
+                    self.pgrep_cmd,
+                    check=False,
+                    capture_output=True,
+                    timeout=sandbox._REAP_CMD_TIMEOUT,
+                ),
+            ],
+        )
+
+
 class RunCheckPhaseTests(unittest.TestCase):
     """Verify _run_check_phase isolation, chown, command assembly, and cleanup."""
 
