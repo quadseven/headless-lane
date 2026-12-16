@@ -372,19 +372,26 @@ class EvaluateTrustTests(unittest.TestCase):
         self.assertIsNone(visible)
 
 
-class BackwardsCompatibilityTests(unittest.TestCase):
-    """Tests verifying lane.github re-exports and monkeypatch seams."""
+class GitHubTrustBoundaryTests(unittest.TestCase):
+    """Tests verifying lane.github retires legacy trust/sanitize re-exports."""
 
-    def test_github_reexports_identical_objects(self):
-        """lane.github exposes identical trust helpers and error classes."""
-        self.assertIs(github._TRUST_FIELDS, trust.TRUST_FIELDS)
-        self.assertIs(github._graphql_repository, trust.graphql_repository)
-        self.assertIs(github._edited_after, trust.edited_after)
+    def test_github_boundary_for_errors_and_retired_reexports(self):
+        """lane.github exposes error classes and omits retired re-export aliases."""
         self.assertIs(github.GitHubRequestError, errors.GitHubRequestError)
         self.assertIs(github.GitHubAPIError, errors.GitHubAPIError)
+        retired = (
+            "HIDDEN",
+            "_hidden_markup",
+            "_TRUST_FIELDS",
+            "_edited_after",
+            "_graphql_repository",
+        )
+        for name in retired:
+            with self.subTest(symbol=name):
+                self.assertFalse(hasattr(github, name))
 
-    def test_github_monkeypatch_seams_remain_effective(self):
-        """Patching _edited_after on lane.github affects GitHub.untrusted_reason."""
+    def test_patching_trust_edited_after_intercepts_github_trust_checks(self):
+        """Patching lane.trust.edited_after intercepts GitHub.untrusted_reason."""
         gh = github.GitHub("https://api.example", "o/r")
         issue = _sample_issue()
         gh.call = lambda method, path, body=None, auth="": (
@@ -393,12 +400,48 @@ class BackwardsCompatibilityTests(unittest.TestCase):
             else {"permission": "write"}
         )
         with unittest.mock.patch.object(
-            github, "_edited_after", return_value="patched edit check"
+            trust, "edited_after", return_value="patched edit check"
         ):
             self.assertEqual(
                 gh.untrusted_reason(1, "lane:sprite"),
                 "patched edit check",
             )
+
+    def test_patching_trust_fields_and_graphql_repository_intercepts_github(self):
+        """Patching TRUST_FIELDS and graphql_repository on lane.trust works."""
+        gh = github.GitHub("https://api.example", "o/r")
+        seen_queries = []
+        issue = _sample_issue()
+
+        def fake_call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                seen_queries.append(body["query"])
+                return {"raw": "payload"}
+            return {"permission": "write"}
+
+        gh.call = fake_call
+        with (
+            unittest.mock.patch.object(trust, "TRUST_FIELDS", "customField"),
+            unittest.mock.patch.object(
+                trust,
+                "graphql_repository",
+                return_value={"i0": issue, "issue": issue},
+            ) as mock_repo,
+        ):
+            gh.prefetch_trust_views([7])
+            reason, visible = gh.check_trust(7, "lane:sprite")
+            single = gh._trust_view(8)
+
+        self.assertIsNone(reason)
+        self.assertEqual(
+            visible,
+            {"title": "Fix turkey weight", "body": "Fix the calculation."},
+        )
+        self.assertIs(single, issue)
+        self.assertEqual(mock_repo.call_count, 2)
+        self.assertEqual(len(seen_queries), 2)
+        for query in seen_queries:
+            self.assertIn("customField", query)
 
 
 class Trust(unittest.TestCase):
