@@ -272,17 +272,15 @@ def _run_agent_phase(cfg, agent_dir: str, issue: dict, deadline: float) -> str:
         return run_agent(cfg, agent_dir, issue, _time_left(deadline))
 
 
-def _verify_and_build_pr_body(
+def _snapshot_and_prove_changes(
     cfg,
     issue_number: int,
     work: str,
     agent_dir: str,
-    plan_text: str,
+    snap: str,
     deadline: float,
-) -> str:
-    """Snapshot, verify red/green, sync back, render PR body, and scan for secrets."""
-    status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="verifying")
-    snap = work + ".snap"
+) -> list[str]:
+    """Snapshot agent changes, prove red/green, sync back, and check for drift."""
     try:
         changed, deleted = tree.snapshot(
             agent_dir, work, snap
@@ -311,11 +309,32 @@ def _verify_and_build_pr_body(
             "the change set moved between the check and the commit",
             code="changeset_drifted",
         )
+    return changed
 
+
+def _render_pr_body(issue_number: int, plan_text: str) -> str:
+    """Parse the agent's PR plan JSON and render the pull request body."""
     plan = prbody.last_json_object(plan_text)
     if plan is None:
         raise Rejected("agent gave no PR plan", code="missing_pr_plan")
-    body = prbody.render(issue_number, plan)
+    return prbody.render(issue_number, plan)
+
+
+def _verify_and_build_pr_body(
+    cfg,
+    issue_number: int,
+    work: str,
+    agent_dir: str,
+    plan_text: str,
+    deadline: float,
+) -> str:
+    """Snapshot, verify red/green, sync back, render PR body, and scan for secrets."""
+    status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="verifying")
+    snap = work + ".snap"
+    changed = _snapshot_and_prove_changes(
+        cfg, issue_number, work, agent_dir, snap, deadline
+    )
+    body = _render_pr_body(issue_number, plan_text)
     assert_no_secrets(
         cfg,
         [(rel, pathlib.Path(snap, rel).read_bytes()) for rel in changed]

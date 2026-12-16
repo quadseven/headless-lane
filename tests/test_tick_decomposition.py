@@ -367,6 +367,116 @@ class WorkOneHelpers(unittest.TestCase):
             self.assertIs(ctx.exception, err)
             self.assertFalse(os.path.exists(agent_dir))
 
+    def test_render_pr_body_renders_valid_json_plan(self):
+        """_render_pr_body parses the trailing JSON object and renders the PR body."""
+        issue_number = 15
+        plan_text = "Completed changes.\n" + json.dumps(VALID_PLAN)
+        body = tick._render_pr_body(issue_number, plan_text)
+        self.assertEqual(body, prbody.render(issue_number, VALID_PLAN))
+
+    def test_render_pr_body_rejects_missing_plan(self):
+        """_render_pr_body raises Rejected with missing_pr_plan when no JSON exists."""
+        with self.assertRaises(tick.Rejected) as ctx:
+            tick._render_pr_body(15, "no json plan in output")
+        self.assertEqual(ctx.exception.code, "missing_pr_plan")
+        self.assertEqual(str(ctx.exception), "agent gave no PR plan")
+
+    def test_snapshot_and_prove_changes_happy_path_returns_changed(self):
+        """_snapshot_and_prove_changes verifies red/green, syncs, and returns files."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            work, agent_dir, snap = self._seed_workspace_dirs(d, cfg, 51)
+            expected_changed = ["kitchen/a.py", "tests/test_a.py"]
+
+            with (
+                unittest.mock.patch.object(
+                    tree,
+                    "snapshot",
+                    return_value=(expected_changed, []),
+                ) as mock_snap,
+                unittest.mock.patch.object(
+                    sandbox, "prove_red_green"
+                ) as mock_prove,
+                unittest.mock.patch.object(tree, "sync_back") as mock_sync,
+                unittest.mock.patch.object(
+                    tick,
+                    "changed_files",
+                    return_value=["tests/test_a.py", "kitchen/a.py"],
+                ),
+                unittest.mock.patch.object(tick.report, "send") as mock_send,
+                unittest.mock.patch.object(tick.time, "time", return_value=100.0),
+            ):
+                changed = tick._snapshot_and_prove_changes(
+                    cfg, 51, work, agent_dir, snap, deadline=600.0
+                )
+
+            self.assertEqual(changed, expected_changed)
+            self.assertFalse(os.path.exists(agent_dir))
+            mock_snap.assert_called_once_with(agent_dir, work, snap)
+            mock_prove.assert_called_once_with(
+                cfg,
+                work,
+                snap,
+                expected_changed,
+                [],
+                ["tests/test_a.py"],
+                300,
+            )
+            mock_sync.assert_called_once_with(snap, work, expected_changed, [])
+            self.assertEqual(
+                [call.args[1] for call in mock_send.call_args_list],
+                ["red", "green"],
+            )
+
+    def test_snapshot_and_prove_changes_cleans_agent_dir_on_snapshot_failure(self):
+        """_snapshot_and_prove_changes removes agent_dir even when snapshot fails."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            work, agent_dir, snap = self._seed_workspace_dirs(d, cfg, 52)
+            err = RuntimeError("snapshot failed")
+
+            with (
+                unittest.mock.patch.object(tree, "snapshot", side_effect=err),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                tick._snapshot_and_prove_changes(
+                    cfg, 52, work, agent_dir, snap, deadline=600.0
+                )
+
+            self.assertIs(ctx.exception, err)
+            self.assertFalse(os.path.exists(agent_dir))
+
+    def test_snapshot_and_prove_changes_rejects_changeset_drift(self):
+        """_snapshot_and_prove_changes raises Rejected on post-sync drift."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            work, agent_dir, snap = self._seed_workspace_dirs(d, cfg, 53)
+
+            with (
+                unittest.mock.patch.object(
+                    tree,
+                    "snapshot",
+                    return_value=(["kitchen/a.py", "tests/test_a.py"], []),
+                ),
+                unittest.mock.patch.object(sandbox, "prove_red_green"),
+                unittest.mock.patch.object(tree, "sync_back"),
+                unittest.mock.patch.object(
+                    tick, "changed_files", return_value=["kitchen/a.py"]
+                ),
+                unittest.mock.patch.object(tick.report, "send"),
+                self.assertRaises(tick.Rejected) as ctx,
+            ):
+                tick._snapshot_and_prove_changes(
+                    cfg, 53, work, agent_dir, snap, deadline=600.0
+                )
+
+            self.assertEqual(ctx.exception.code, "changeset_drifted")
+            self.assertEqual(
+                str(ctx.exception),
+                "the change set moved between the check and the commit",
+            )
+            self.assertFalse(os.path.exists(agent_dir))
+
     def test_prepare_workspace_cleans_partial_dirs_on_failure(self):
         """_prepare_workspace removes work and agent_dir if preparation fails."""
         with tempfile.TemporaryDirectory() as d:
