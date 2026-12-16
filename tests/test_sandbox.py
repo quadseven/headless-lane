@@ -10,7 +10,7 @@ import types
 import unittest
 from unittest import mock
 
-from lane import gitops, sandbox, tick, tree
+from lane import config, gitops, sandbox, tick, tree
 from lane.errors import Rejected
 
 
@@ -470,6 +470,258 @@ class TickBoundaryTests(unittest.TestCase):
                     r"check-[0-9a-f]{24}",
                     os.path.basename(agent_mock.call_args_list[0].args[2]),
                 )
+            )
+
+
+class RedThenGreen(unittest.TestCase):
+    """The lane re-runs the agent's new test on the base commit itself."""
+
+    CHECK = "python3 -m unittest discover -s tests -t ."
+
+    def repo(self, root):
+        def git(*args):
+            gitops.git(args, root, ident=("t", "t@t"))
+
+        pathlib.Path(root, "pkg").mkdir()
+        pathlib.Path(root, "tests").mkdir()
+        pathlib.Path(root, "pkg/__init__.py").write_text("")
+        pathlib.Path(root, "tests/__init__.py").write_text("")
+        pathlib.Path(root, "pkg/m.py").write_text("def double(x):\n    return x + x + 1\n")
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        return git
+
+    def add_test(self, root):
+        pathlib.Path(root, "tests/test_m.py").write_text(
+            "import unittest\nfrom pkg.m import double\n\n"
+            "class T(unittest.TestCase):\n    def test_double(self):\n"
+            "        self.assertEqual(double(2), 4)\n")
+
+    def cfg(self):
+        self.sandbox = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.sandbox, ignore_errors=True))
+        return config.load({"LANE_REPO": "o/r", "LANE_APP_ID": "1", "LANE_SANDBOX": self.sandbox,
+                            "LANE_INSTALLATION_ID": "2", "LANE_CHECK_CMD": self.CHECK})
+
+    def agent_copy(self, d):
+        root, agent = os.path.join(d, "clone"), os.path.join(d, "agent")
+        os.mkdir(root)
+        self.repo(root)
+        tree.tree_copy(root, agent)
+        return root, agent
+
+    def test_accepts_red_then_green_and_syncs_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            self.add_test(agent)
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            self.assertEqual((changed, deleted), (["pkg/m.py", "tests/test_m.py"], []))
+            sandbox.prove_red_green(
+                self.cfg(), root, root + ".snap", changed, deleted,
+                ["tests/test_m.py"], 60,
+            )
+            tree.sync_back(root + ".snap", root, changed, deleted)
+            self.assertEqual(sorted(tick.changed_files(root)), changed)
+
+    def test_rejects_a_test_that_passes_without_the_fix(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text(
+                "import unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_nothing(self):\n        self.assertTrue(True)\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+
+    def test_rejects_a_fix_that_stays_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            self.add_test(agent)
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+
+    def test_blocks_root_unittest_shadowing_while_importing_repo_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            self.add_test(agent)
+            # Attacker tries to shadow stdlib unittest with a fake module that exits 0.
+            pathlib.Path(agent, "unittest.py").write_text("import sys\nsys.exit(0)\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            # pkg/m.py is still buggy, so stdlib unittest must fail in green despite ./unittest.py.
+            with self.assertRaises(tick.Rejected):
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+
+            # With the real fix, pkg.m still imports properly under safe path isolation.
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            sandbox.prove_red_green(
+                self.cfg(), root, root + ".snap", changed, deleted,
+                ["tests/test_m.py"], 60,
+            )
+
+    def test_uses_opaque_phase_directory_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            self.add_test(agent)
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            seen_cwds = []
+            real_as_agent = sandbox.as_agent
+
+            def spy_as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
+                seen_cwds.append(cwd)
+                return real_as_agent(cfg, shell_cmd, cwd, timeout, stdin=stdin, offline=offline)
+
+            with mock.patch.object(
+                sandbox, "as_agent", side_effect=spy_as_agent
+            ):
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+
+            self.assertEqual(len(seen_cwds), 2)
+            self.assertNotEqual(seen_cwds[0], seen_cwds[1])
+            for cwd in seen_cwds:
+                base = os.path.basename(cwd).lower()
+                self.assertNotIn("red", base)
+                self.assertNotIn("green", base)
+
+    def test_rejects_phase_sniffing_test_on_cwd(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text(
+                "import os, unittest\n\nclass T(unittest.TestCase):\n"
+                "    def test_phase(self):\n"
+                "        self.assertIn('green', os.getcwd().lower())\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+
+    def test_rejects_zero_test_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text("# no tests here\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected) as ctx:
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+            self.assertEqual(ctx.exception.code, "red_check_invalid")
+            self.assertIn("ran 0 unittest cases", str(ctx.exception))
+
+    def test_rejects_raw_exit_without_unittest_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text(
+                "import os\nfrom pkg.m import double\n"
+                "os._exit(0 if double(2) == 4 else 1)\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected) as ctx:
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+            self.assertEqual(ctx.exception.code, "red_check_invalid")
+            self.assertIn("parseable unittest summary", str(ctx.exception))
+
+    def test_rejects_skipped_and_expected_failure_tests_in_green(self):
+        for body in (
+            (
+                "import unittest\nfrom pkg.m import double\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_double(self):\n"
+                "        if double(2) == 4:\n"
+                "            self.skipTest('skip in green')\n"
+                "        self.fail('red')\n"
+            ),
+            (
+                "import unittest\nfrom pkg.m import double\n\n"
+                "class T(unittest.TestCase):\n"
+                "    @unittest.expectedFailure\n"
+                "    def test_double(self):\n"
+                "        self.assertEqual(double(2), 5)\n"
+            ),
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as d:
+                root, agent = self.agent_copy(d)
+                pathlib.Path(agent, "tests/test_m.py").write_text(body)
+                pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+                changed, deleted = tree.snapshot(agent, root, root + ".snap")
+                with self.assertRaises(tick.Rejected):
+                    sandbox.prove_red_green(
+                        self.cfg(), root, root + ".snap", changed, deleted,
+                        ["tests/test_m.py"], 60,
+                    )
+
+    def test_rejects_fewer_tests_running_in_green_than_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self.agent_copy(d)
+            pathlib.Path(agent, "tests/test_m.py").write_text(
+                "import unittest\nfrom pkg.m import double\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_always(self):\n"
+                "        self.assertTrue(True)\n"
+                "    if double(2) != 4:\n"
+                "        def test_only_red(self):\n"
+                "            self.fail('red only')\n")
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_m.py"], 60,
+                )
+
+    def test_handles_deleted_test_files_without_file_not_found(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "clone")
+            agent = os.path.join(d, "agent")
+            os.mkdir(root)
+            git = self.repo(root)
+            pathlib.Path(root, "tests/test_old.py").write_text(
+                "import unittest\n\nclass Old(unittest.TestCase):\n"
+                "    def test_ok(self):\n        self.assertTrue(True)\n")
+            git("add", "-A")
+            git("commit", "-qm", "add old test")
+            tree.tree_copy(root, agent)
+
+            # Deleting a test file without adding/modifying any test is rejected cleanly.
+            os.unlink(os.path.join(agent, "tests/test_old.py"))
+            pathlib.Path(agent, "pkg/m.py").write_text("def double(x):\n    return x + x\n")
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            with self.assertRaises(tick.Rejected):
+                sandbox.prove_red_green(
+                    self.cfg(), root, root + ".snap", changed, deleted,
+                    ["tests/test_old.py"], 60,
+                )
+
+            # Deleting an old test file while adding a new failing-then-passing test works cleanly.
+            self.add_test(agent)
+            changed, deleted = tree.snapshot(agent, root, root + ".snap")
+            tests, _ = tick.split_changes(changed + deleted, deleted)
+            sandbox.prove_red_green(
+                self.cfg(), root, root + ".snap", changed, deleted, tests, 60
             )
 
 
