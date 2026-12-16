@@ -21,7 +21,7 @@ import sys
 import time
 
 from . import config as config_mod
-from . import prbody, report, sandbox
+from . import prbody, report, sandbox, tree
 from . import status as status_mod
 from .checks import (
     FORBIDDEN_PREFIXES,  # noqa: F401 - re-exported for backwards compatibility
@@ -39,53 +39,11 @@ from .gitops import (
     git,
 )
 from .heartbeat import heartbeat
-from .sandbox import (
-    _DIFF_CHUNK_SIZE,  # noqa: F401 - re-exported for backwards compatibility
-    _files_equal,
-    _inside,  # noqa: F401 - re-exported for backwards compatibility
-    _read_nofollow,  # noqa: F401 - re-exported for backwards compatibility
-    apply_changes,  # noqa: F401 - re-exported for backwards compatibility
-    reap_agent,
-    sync_back,
-    tree_copy,
-)
 from .sanitize import visible
 from .sprite import (
     SOCK,  # noqa: F401 - re-exported for backwards compatibility
     hold,
 )
-
-
-def as_agent(cfg, shell_cmd, cwd, timeout, stdin=None, offline=False):
-    """Delegate to lane.sandbox.as_agent, honoring lane.tick.reap_agent patches."""
-    return sandbox.as_agent(
-        cfg,
-        shell_cmd,
-        cwd,
-        timeout,
-        stdin=stdin,
-        offline=offline,
-        reaper=reap_agent,
-    )
-
-
-def diff_trees(agent_dir, work):
-    """Delegate to lane.sandbox.diff_trees, honoring lane.tick patches."""
-    return sandbox.diff_trees(
-        agent_dir, work, files_equal=_files_equal, git_fn=git
-    )
-
-
-def snapshot(agent_dir, work, snap):
-    """Delegate to lane.sandbox.snapshot, honoring lane.tick.diff_trees/git patches."""
-    return sandbox.snapshot(agent_dir, work, snap, diff_fn=diff_trees)
-
-
-def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout):
-    """Delegate to lane.sandbox.prove_red_green, honoring lane.tick.as_agent patches."""
-    return sandbox.prove_red_green(
-        cfg, work, snap, changed, deleted, tests, timeout, runner=as_agent
-    )
 
 
 # -- the coding agent --------------------------------------------------------
@@ -235,8 +193,13 @@ def run_agent(cfg, agent_dir, issue, timeout):
                            body=visible(issue.get("body"))[:4000], check=cfg.check_cmd)
     home = os.path.expanduser("~" + cfg.agent_user) if cfg.agent_user else os.path.expanduser("~")
     deny = ",".join(f"'{t}(/{home}/**)'" for t in ("Read", "Edit", "Write", "Glob", "Grep"))
-    out = as_agent(cfg, "exec " + cfg.agent_cmd + " --disallowedTools " + deny, agent_dir,
-                   timeout, stdin=prompt)
+    out = sandbox.as_agent(
+        cfg,
+        "exec " + cfg.agent_cmd + " --disallowedTools " + deny,
+        agent_dir,
+        timeout,
+        stdin=prompt,
+    )
     keep_refreshed_login(cfg)
     wipe_agent_home(cfg)  # the checks that follow run agent code; no login on disk for them
     if out.returncode != 0:
@@ -299,7 +262,7 @@ def _prepare_workspace(cfg, gh, issue_number: int) -> tuple[str, str, str, str, 
 
         # The agent's copy: plain files, no .git, owned by the agent user.
         os.makedirs(cfg.sandbox, exist_ok=True)
-        tree_copy(work, agent_dir)
+        tree.tree_copy(work, agent_dir)
         if cfg.agent_user:
             subprocess.run(["chown", "-R", cfg.agent_user, agent_dir], check=True)
     except BaseException:
@@ -335,11 +298,15 @@ def _verify_and_build_pr_body(
     status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="verifying")
     snap = work + ".snap"
     try:
-        changed, deleted = snapshot(agent_dir, work, snap)  # agent processes are reaped
+        changed, deleted = tree.snapshot(
+            agent_dir, work, snap
+        )  # agent processes are reaped
     finally:
         shutil.rmtree(agent_dir, ignore_errors=True)
     tests, other = split_changes(changed + deleted, deleted)
-    prove_red_green(cfg, work, snap, changed, deleted, tests, min(300, _time_left(deadline)))
+    sandbox.prove_red_green(
+        cfg, work, snap, changed, deleted, tests, min(300, _time_left(deadline))
+    )
     report.send(
         cfg.report_url,
         "red",
@@ -352,7 +319,7 @@ def _verify_and_build_pr_body(
         f"#{issue_number}: all checks pass with the fix ({', '.join(other)})",
         cfg.repo,
     )
-    sync_back(snap, work, changed, deleted)
+    tree.sync_back(snap, work, changed, deleted)
     if sorted(changed_files(work)) != sorted(changed + deleted):
         raise Rejected(
             "the change set moved between the check and the commit",

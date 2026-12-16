@@ -1,4 +1,4 @@
-"""Unit tests for lane.sandbox helpers and lane.tick backwards-compat exports."""
+"""Unit tests for lane.sandbox helpers and direct module boundaries."""
 
 import os
 import pathlib
@@ -9,7 +9,7 @@ import types
 import unittest
 from unittest import mock
 
-from lane import gitops, sandbox, tick
+from lane import gitops, sandbox, tick, tree
 from lane.errors import Rejected
 
 
@@ -261,38 +261,41 @@ class ProveRedGreenTests(unittest.TestCase):
             self.assertEqual(chown_mock.call_count, 2)
 
 
-class TickBackwardsCompatibilityTests(unittest.TestCase):
-    """Verify lane.tick re-exports and monkeypatch seams remain intact."""
+class TickBoundaryTests(unittest.TestCase):
+    """Verify legacy sandbox/tree wrappers are retired from lane.tick."""
 
-    def test_tick_reexports_sandbox_symbols(self):
+    def test_tick_does_not_reexport_retired_sandbox_or_tree_symbols(self):
         for name in (
+            "as_agent",
             "reap_agent",
+            "prove_red_green",
             "tree_copy",
             "_DIFF_CHUNK_SIZE",
             "_files_equal",
+            "diff_trees",
             "_read_nofollow",
+            "snapshot",
             "_inside",
             "apply_changes",
             "sync_back",
         ):
             with self.subTest(symbol=name):
-                self.assertIs(getattr(tick, name), getattr(sandbox, name))
-        for name in ("as_agent", "diff_trees", "snapshot", "prove_red_green"):
-            with self.subTest(wrapper=name):
-                self.assertTrue(callable(getattr(tick, name)))
+                self.assertFalse(hasattr(tick, name))
 
-    def test_tick_diff_trees_honors_files_equal_patch(self):
+    def test_tree_diff_trees_honors_files_equal_patch(self):
         with tempfile.TemporaryDirectory() as d:
             work = os.path.join(d, "work")
             agent = os.path.join(d, "agent")
             _init_repo(work, {"pkg/a.py": "abc\n"})
-            sandbox.tree_copy(work, agent)
-            with mock.patch.object(tick, "_files_equal", return_value=False) as eq_mock:
-                changed, deleted = tick.diff_trees(agent, work)
+            tree.tree_copy(work, agent)
+            with mock.patch.object(
+                tree, "_files_equal", return_value=False
+            ) as eq_mock:
+                changed, deleted = tree.diff_trees(agent, work)
             self.assertEqual((changed, deleted), (["pkg/a.py"], []))
             eq_mock.assert_called_once()
 
-    def test_tick_prove_red_green_honors_as_agent_patch(self):
+    def test_sandbox_prove_red_green_honors_as_agent_patch(self):
         with tempfile.TemporaryDirectory() as d:
             work = os.path.join(d, "work")
             snap = os.path.join(d, "snap")
@@ -311,9 +314,9 @@ class TickBackwardsCompatibilityTests(unittest.TestCase):
                 _proc(0, stderr=_summary(1, "OK")),
             ]
             with mock.patch.object(
-                tick, "as_agent", side_effect=responses
+                sandbox, "as_agent", side_effect=responses
             ) as agent_mock:
-                tick.prove_red_green(
+                sandbox.prove_red_green(
                     cfg,
                     work,
                     snap,
