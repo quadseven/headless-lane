@@ -56,10 +56,8 @@ def _check_agent_dirs(root, rel_root, dirs):
             )
 
 
-def _check_agent_file(root, rel_root, name, work, eq_fn):
-    """Validate one agent file and return (rel, is_changed), or None if skipped."""
-    full = os.path.join(root, name)
-    rel = name if rel_root == "." else os.path.join(rel_root, name)
+def _validate_agent_file(full: str, rel: str, name: str) -> os.stat_result:
+    """Validate that an agent file is a safe regular file and return its lstat."""
     if name == ".git":
         raise Rejected(
             "the agent created a .git path: " + rel,
@@ -78,18 +76,31 @@ def _check_agent_file(root, rel_root, name, work, eq_fn):
             "the agent left a special, linked or foreign file: " + rel,
             code="agent_special_file",
         )
-    if name.endswith((".pyc", ".pyo")):
-        return None
+    return st
+
+
+def _is_agent_file_changed(
+    full: str, st: os.stat_result, work: str, rel: str, eq_fn
+) -> bool:
+    """Return True if a validated agent file differs from the clone at work/rel."""
     mine_path = os.path.join(work, rel)
     try:
         mine_st = os.stat(mine_path)
     except OSError:
-        return rel, True
+        return True
     if not stat.S_ISREG(mine_st.st_mode) or mine_st.st_size != st.st_size:
-        return rel, True
-    if st.st_size > 0 and not eq_fn(mine_path, full):
-        return rel, True
-    return rel, False
+        return True
+    return st.st_size > 0 and not eq_fn(mine_path, full)
+
+
+def _check_agent_file(root, rel_root, name, work, eq_fn):
+    """Validate one agent file and return (rel, is_changed), or None if skipped."""
+    full = os.path.join(root, name)
+    rel = name if rel_root == "." else os.path.join(rel_root, name)
+    st = _validate_agent_file(full, rel, name)
+    if name.endswith((".pyc", ".pyo")):
+        return None
+    return rel, _is_agent_file_changed(full, st, work, rel, eq_fn)
 
 
 def diff_trees(agent_dir, work, *, files_equal=None, git_fn=None):
