@@ -3,7 +3,7 @@
 import unittest
 
 from lane import config as lane_config
-from lane.tick import FORBIDDEN_PREFIXES
+from lane.checks import FORBIDDEN_PREFIXES
 from tests.test_readme_doc import ROOT, extract_repo_paths
 
 AGENTS = ROOT / "AGENTS.md"
@@ -97,9 +97,12 @@ class AgentsDoc(unittest.TestCase):
             f"AGENTS.md must document default LANE_CHECK_CMD: {cfg.check_cmd}",
         )
 
-    def test_documented_forbidden_prefixes_match_tick(self):
-        """Assert AGENTS.md documents every prefix in lane/tick.py FORBIDDEN_PREFIXES."""
-        self.assertTrue(FORBIDDEN_PREFIXES, "expected non-empty FORBIDDEN_PREFIXES in lane/tick.py")
+    def test_documented_forbidden_prefixes_match_checks(self):
+        """Assert AGENTS.md documents every prefix in lane/checks.py."""
+        self.assertTrue(
+            FORBIDDEN_PREFIXES,
+            "expected non-empty FORBIDDEN_PREFIXES in lane/checks.py",
+        )
         section = _repo_section(AGENTS.read_text(encoding="utf-8"))
         missing = [prefix for prefix in FORBIDDEN_PREFIXES if f"`{prefix}`" not in section]
         self.assertEqual(

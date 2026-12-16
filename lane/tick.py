@@ -23,27 +23,13 @@ import time
 from . import config as config_mod
 from . import prbody, report, sandbox, tree
 from . import status as status_mod
-from .checks import (
-    FORBIDDEN_PREFIXES,  # noqa: F401 - re-exported for backwards compatibility
-    _UNITTEST_SUMMARY,  # noqa: F401 - re-exported for backwards compatibility
-    _validate_green_result,  # noqa: F401 - re-exported for backwards compatibility
-    _validate_red_result,  # noqa: F401 - re-exported for backwards compatibility
-    parse_unittest_result,  # noqa: F401 - re-exported for backwards compatibility
-    split_changes,
-)
+from .checks import split_changes
 from .errors import Rejected
 from .github import GitHub
-from .gitops import (
-    GitCommandError,  # noqa: F401 - re-exported for backwards compatibility
-    changed_files,
-    git,
-)
+from .gitops import changed_files, git
 from .heartbeat import heartbeat
 from .sanitize import visible
-from .sprite import (
-    SOCK,  # noqa: F401 - re-exported for backwards compatibility
-    hold,
-)
+from .sprite import hold
 
 
 # -- the coding agent --------------------------------------------------------

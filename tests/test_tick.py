@@ -11,7 +11,7 @@ import time
 import unittest
 import unittest.mock
 
-from lane import config, prbody, report, sandbox, status, tick
+from lane import config, gitops, prbody, report, sandbox, status, tick
 
 PLAN = {
     "why": "double(x) added an extra 1 to every result.",
@@ -317,7 +317,7 @@ class TickOrchestrationTests(unittest.TestCase):
             ),
             (
                 "git_runtime_error",
-                tick.GitCommandError("fatal: SECRET_GIT_TOKEN"),
+                gitops.GitCommandError("fatal: SECRET_GIT_TOKEN"),
                 "git_error",
             ),
             (
@@ -566,6 +566,25 @@ class WorkOneOrchestrationTests(unittest.TestCase):
 
             self.assertEqual(ctx.exception.code, "changeset_drifted")
             gh.open_pr.assert_not_called()
+
+
+class TickBoundaryTests(unittest.TestCase):
+    """Verify legacy backwards-compatibility re-exports are retired on lane.tick."""
+
+    def test_tick_does_not_expose_retired_reexports(self):
+        """The 7 retired legacy re-export symbols are absent on lane.tick."""
+        retired = (
+            "FORBIDDEN_PREFIXES",
+            "_UNITTEST_SUMMARY",
+            "_validate_green_result",
+            "_validate_red_result",
+            "parse_unittest_result",
+            "GitCommandError",
+            "SOCK",
+        )
+        for name in retired:
+            with self.subTest(symbol=name):
+                self.assertFalse(hasattr(tick, name))
 
 
 if __name__ == "__main__":

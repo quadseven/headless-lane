@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import config, sandbox, status, tick, tree
+from lane import checks, config, sandbox, status, tick, tree
 from lane.github import GitHub
 
 
@@ -327,7 +327,7 @@ class RedThenGreen(unittest.TestCase):
         bar = "-" * 70
         spaced = f"{bar}\nRan 5 tests in 0.012s\n\nFAILED (failures=1, errors=2, skipped=1)\n"
         self.assertEqual(
-            tick.parse_unittest_result(spaced),
+            checks.parse_unittest_result(spaced),
             {
                 "ran": 5,
                 "status": "FAILED",
@@ -343,7 +343,7 @@ class RedThenGreen(unittest.TestCase):
             "OK (skipped=1,expected failures=2,unexpected successes=1)\n"
         )
         self.assertEqual(
-            tick.parse_unittest_result(compact),
+            checks.parse_unittest_result(compact),
             {
                 "ran": 4,
                 "status": "OK",
@@ -362,7 +362,7 @@ class RedThenGreen(unittest.TestCase):
             f"{bar}\nRan 2 tests in 0.001s\n\nFAILED (failures=1, )\n",
         ):
             with self.subTest(bad=bad):
-                self.assertIsNone(tick.parse_unittest_result(bad))
+                self.assertIsNone(checks.parse_unittest_result(bad))
 
     def test_rejects_skipped_and_expected_failure_tests_in_green(self):
         for body in (
