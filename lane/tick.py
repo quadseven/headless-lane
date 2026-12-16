@@ -21,7 +21,7 @@ import sys
 import time
 
 from . import config as config_mod
-from . import prbody, report, sandbox, tree
+from . import prbody, reasons, report, sandbox, tree
 from . import status as status_mod
 from .checks import split_changes
 from .errors import Rejected
@@ -381,7 +381,7 @@ def work_one(cfg, gh, issue, deadline):
 
 
 def _report_skip(cfg, issue_number: int, raw_reason: str) -> tuple[str, str]:
-    code, summary = status_mod.classify_skip(raw_reason)
+    code, summary = reasons.classify_skip(raw_reason)
     print(f"skipping #{issue_number}: {raw_reason}", file=sys.stderr)
     if status_mod.record_skip(cfg.workdir, issue_number, code, summary):
         report.send(cfg.report_url, "skip", f"#{issue_number}: skipped ({code}): {summary}", cfg.repo)
@@ -456,7 +456,7 @@ def _finish_idle_tick(cfg, skipped_numbers, last_skip, message: str) -> str:
 def _record_stopped_issue(cfg, gh, issue_number: int, err: BaseException) -> str:
     """Log, report, comment on GitHub, and persist status for a stopped issue."""
     print(f"stopped on #{issue_number}: {err!r}", file=sys.stderr)  # full detail: lane log only
-    code, summary = status_mod.classify_error(err)
+    code, summary = reasons.classify_error(err)
     report.send(cfg.report_url, "error", f"#{issue_number}: stopped ({code}): {summary}", cfg.repo)
     with contextlib.suppress(Exception):
         gh.comment(
@@ -478,7 +478,7 @@ def _record_stopped_issue(cfg, gh, issue_number: int, err: BaseException) -> str
 
 def _record_crashed_tick(cfg, issue_number, err: BaseException) -> None:
     """Persist a crashed tick status without masking the original exception."""
-    code, summary = status_mod.classify_error(err)
+    code, summary = reasons.classify_error(err)
     with contextlib.suppress(OSError):
         status_mod.finish_tick(
             cfg.workdir,

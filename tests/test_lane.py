@@ -6,7 +6,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import checks, config, sandbox, status, tick, tree
+from lane import checks, config, reasons, sandbox, status, tick, tree
 from lane.github import GitHub
 
 
@@ -469,7 +469,7 @@ class TickErrorHandling(unittest.TestCase):
                 result = tick.tick(cfg)
 
             self.assertEqual(result, "stopped")
-            expected_summary = status.FAILURE_REASONS["internal_error"]
+            expected_summary = reasons.FAILURE_REASONS["internal_error"]
             gh.comment.assert_called_once_with(
                 42,
                 f"headless-lane stopped without opening a pull request (internal_error): {expected_summary}"

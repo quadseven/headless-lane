@@ -11,7 +11,7 @@ import time
 import unittest
 import unittest.mock
 
-from lane import config, gitops, prbody, report, sandbox, status, tick
+from lane import config, gitops, prbody, reasons, report, sandbox, status, tick
 
 PLAN = {
     "why": "double(x) added an extra 1 to every result.",
@@ -369,7 +369,7 @@ class TickOrchestrationTests(unittest.TestCase):
                     result = tick.tick(cfg)
 
                 self.assertEqual(result, "stopped")
-                expected_summary = status.FAILURE_REASONS[expected_code]
+                expected_summary = reasons.FAILURE_REASONS[expected_code]
                 self.assertEqual(len(sent), 1)
                 self.assertEqual(sent[0][1], "error")
                 self.assertIn(expected_code, sent[0][2])

@@ -17,7 +17,7 @@ import unittest.mock
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from lane import http_pool, status
+from lane import http_pool, reasons
 from lane.github import (
     GitHub,
     GitHubAPIError,
@@ -515,7 +515,7 @@ class GitHubPooling(unittest.TestCase):
 
         self.assertEqual(str(pooled_ctx.exception), str(opener_ctx.exception))
         self.assertEqual(
-            status.classify_error(pooled_ctx.exception)[0], "github_api_error"
+            reasons.classify_error(pooled_ctx.exception)[0], "github_api_error"
         )
         self.assertIsInstance(pooled_ctx.exception, RuntimeError)
 

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import config, prbody, sandbox, status, tick, tree
+from lane import config, prbody, reasons, sandbox, status, tick, tree
 
 VALID_PLAN = {
     "why": "Decompose oversized orchestration functions into focused helpers.",
@@ -529,7 +529,9 @@ class TickHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
             # Pre-seed an older skip for issue 12 so we verify clear_skip removes it
-            status.record_skip(d, 12, "edited_after_label", status.SKIP_REASONS["edited_after_label"])
+            status.record_skip(
+                d, 12, "edited_after_label", reasons.SKIP_REASONS["edited_after_label"]
+            )
             queue = [{"number": n} for n in range(1, 13)]
             gh = unittest.mock.Mock()
             gh.check_trust.side_effect = [
@@ -578,7 +580,9 @@ class TickHelpers(unittest.TestCase):
     def test_finish_idle_tick_handles_empty_and_skipped_queues(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _make_cfg(d)
-            status.record_skip(d, 99, "no_label_event", status.SKIP_REASONS["no_label_event"])
+            status.record_skip(
+                d, 99, "no_label_event", reasons.SKIP_REASONS["no_label_event"]
+            )
             stderr = io.StringIO()
             with unittest.mock.patch.object(tick.sys, "stderr", stderr):
                 out = tick._finish_idle_tick(
@@ -591,13 +595,17 @@ class TickHelpers(unittest.TestCase):
             self.assertIsNone(state["last"]["reason_code"])
             self.assertIn("queue empty; back to sleep", stderr.getvalue())
 
-            status.record_skip(d, 7, "no_label_event", status.SKIP_REASONS["no_label_event"])
-            status.record_skip(d, 8, "edited_after_label", status.SKIP_REASONS["edited_after_label"])
+            status.record_skip(
+                d, 7, "no_label_event", reasons.SKIP_REASONS["no_label_event"]
+            )
+            status.record_skip(
+                d, 8, "edited_after_label", reasons.SKIP_REASONS["edited_after_label"]
+            )
             with unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
                 out2 = tick._finish_idle_tick(
                     cfg,
                     {7},
-                    (7, "no_label_event", status.SKIP_REASONS["no_label_event"]),
+                    (7, "no_label_event", reasons.SKIP_REASONS["no_label_event"]),
                     "no trusted issue in the queue; back to sleep",
                 )
             self.assertEqual(out2, "idle")
