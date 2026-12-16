@@ -730,5 +730,185 @@ class SandboxBoundaryTests(unittest.TestCase):
             )
 
 
+class CheckAgentFileHelpersTests(unittest.TestCase):
+    """Verify _validate_agent_file and _is_agent_file_changed helpers directly."""
+
+    def test_validate_agent_file_accepts_regular_file(self):
+        """Return os.stat_result for a regular single-link file."""
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d, "mod.py")
+            path.write_text("value = 1\n", encoding="utf-8")
+
+            st = tree._validate_agent_file(str(path), "pkg/mod.py", "mod.py")
+
+            self.assertIsInstance(st, os.stat_result)
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(st.st_size, len(b"value = 1\n"))
+            self.assertEqual(st.st_nlink, 1)
+
+    def test_validate_agent_file_rejects_git_symlink_hardlink_and_fifo(self):
+        """Reject .git, symlink, hardlink, and non-regular paths with exact codes."""
+        with tempfile.TemporaryDirectory() as d:
+            regular = pathlib.Path(d, "base.py")
+            regular.write_text("x = 1\n", encoding="utf-8")
+
+            git_file = pathlib.Path(d, ".git")
+            git_file.write_text("gitdir: /srv/repo", encoding="utf-8")
+            with self.assertRaises(Rejected) as git_ctx:
+                tree._validate_agent_file(str(git_file), "pkg/.git", ".git")
+            self.assertEqual(git_ctx.exception.code, "agent_created_git_path")
+            self.assertEqual(
+                str(git_ctx.exception),
+                "the agent created a .git path: pkg/.git",
+            )
+
+            symlink = pathlib.Path(d, "sym.py")
+            os.symlink(regular, symlink)
+            with self.assertRaises(Rejected) as sym_ctx:
+                tree._validate_agent_file(str(symlink), "pkg/sym.py", "sym.py")
+            self.assertEqual(sym_ctx.exception.code, "agent_created_symlink")
+            self.assertEqual(
+                str(sym_ctx.exception),
+                "the agent created a symlink: pkg/sym.py",
+            )
+
+            hardlink = pathlib.Path(d, "hard.py")
+            os.link(regular, hardlink)
+            with self.assertRaises(Rejected) as hard_ctx:
+                tree._validate_agent_file(str(hardlink), "pkg/hard.py", "hard.py")
+            self.assertEqual(hard_ctx.exception.code, "agent_special_file")
+            self.assertEqual(
+                str(hard_ctx.exception),
+                "the agent left a special, linked or foreign file: pkg/hard.py",
+            )
+
+            fifo = pathlib.Path(d, "pipe")
+            os.mkfifo(fifo)
+            with self.assertRaises(Rejected) as fifo_ctx:
+                tree._validate_agent_file(str(fifo), "pkg/pipe", "pipe")
+            self.assertEqual(fifo_ctx.exception.code, "agent_special_file")
+            self.assertEqual(
+                str(fifo_ctx.exception),
+                "the agent left a special, linked or foreign file: pkg/pipe",
+            )
+
+    def test_is_agent_file_changed_for_new_and_non_regular_work_paths(self):
+        """Report changed without calling eq_fn when work path is missing or a dir."""
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            agent = os.path.join(d, "agent")
+            os.makedirs(os.path.join(work, "pkg/dir_entry"))
+            os.makedirs(os.path.join(agent, "pkg"))
+
+            new_file = pathlib.Path(agent, "pkg/new.py")
+            new_file.write_text("new = 1\n", encoding="utf-8")
+            replaced_dir = pathlib.Path(agent, "pkg/dir_entry")
+            replaced_dir.write_text("now a file\n", encoding="utf-8")
+
+            eq_calls = []
+
+            def spy_eq(work_path, agent_path):
+                """Record equality checks."""
+                eq_calls.append((work_path, agent_path))
+                return True
+
+            self.assertTrue(
+                tree._is_agent_file_changed(
+                    str(new_file),
+                    os.lstat(new_file),
+                    work,
+                    "pkg/new.py",
+                    spy_eq,
+                )
+            )
+            self.assertTrue(
+                tree._is_agent_file_changed(
+                    str(replaced_dir),
+                    os.lstat(replaced_dir),
+                    work,
+                    "pkg/dir_entry",
+                    spy_eq,
+                )
+            )
+            self.assertEqual(eq_calls, [])
+
+    def test_is_agent_file_changed_by_size_content_and_empty_fast_path(self):
+        """Compare size, content via eq_fn, and skip eq_fn for empty or resized."""
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            agent = os.path.join(d, "agent")
+            os.makedirs(os.path.join(work, "pkg"))
+            os.makedirs(os.path.join(agent, "pkg"))
+
+            fixtures = {
+                "pkg/same.py": ("abcd", "abcd"),
+                "pkg/diff_size.py": ("a", "abcd"),
+                "pkg/diff_content.py": ("abcd", "abce"),
+                "pkg/empty.py": ("", ""),
+            }
+            for rel, (work_text, agent_text) in fixtures.items():
+                pathlib.Path(work, rel).write_text(work_text, encoding="utf-8")
+                pathlib.Path(agent, rel).write_text(agent_text, encoding="utf-8")
+
+            eq_calls = []
+
+            def spy_eq(work_path, agent_path):
+                """Record and delegate file byte equality checks."""
+                eq_calls.append((work_path, agent_path))
+                return tree._files_equal(work_path, agent_path)
+
+            same_path = os.path.join(agent, "pkg/same.py")
+            self.assertFalse(
+                tree._is_agent_file_changed(
+                    same_path,
+                    os.lstat(same_path),
+                    work,
+                    "pkg/same.py",
+                    spy_eq,
+                )
+            )
+
+            diff_size_path = os.path.join(agent, "pkg/diff_size.py")
+            self.assertTrue(
+                tree._is_agent_file_changed(
+                    diff_size_path,
+                    os.lstat(diff_size_path),
+                    work,
+                    "pkg/diff_size.py",
+                    spy_eq,
+                )
+            )
+
+            diff_content_path = os.path.join(agent, "pkg/diff_content.py")
+            self.assertTrue(
+                tree._is_agent_file_changed(
+                    diff_content_path,
+                    os.lstat(diff_content_path),
+                    work,
+                    "pkg/diff_content.py",
+                    spy_eq,
+                )
+            )
+
+            empty_path = os.path.join(agent, "pkg/empty.py")
+            self.assertFalse(
+                tree._is_agent_file_changed(
+                    empty_path,
+                    os.lstat(empty_path),
+                    work,
+                    "pkg/empty.py",
+                    spy_eq,
+                )
+            )
+
+            self.assertEqual(
+                eq_calls,
+                [
+                    (os.path.join(work, "pkg/same.py"), same_path),
+                    (os.path.join(work, "pkg/diff_content.py"), diff_content_path),
+                ],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
