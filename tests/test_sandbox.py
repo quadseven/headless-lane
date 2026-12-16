@@ -59,11 +59,11 @@ class BuildAgentCmdTests(unittest.TestCase):
     """Verify _build_agent_cmd argv construction and privilege/namespace wrapping."""
 
     def test_single_user_fallback_scrubs_env_and_quotes_cwd(self):
-        cfg = _make_cfg("/tmp/sandbox", agent_user="")
-        cwd = "/tmp/work dir/it's here"
+        cfg = _make_cfg("/srv/sandbox", agent_user="")
+        cwd = "/workspace/work dir/it's here"
         with mock.patch.dict(
             sandbox.os.environ,
-            {"HOME": "/tmp/user-home", "PATH": "/custom/bin:/usr/bin"},
+            {"HOME": "/home/tester", "PATH": "/custom/bin:/usr/bin"},
             clear=True,
         ):
             cmd = sandbox._build_agent_cmd(cfg, "echo hi", cwd)
@@ -73,7 +73,7 @@ class BuildAgentCmdTests(unittest.TestCase):
             [
                 "env",
                 "-i",
-                "HOME=/tmp/user-home",
+                "HOME=/home/tester",
                 "PATH=/custom/bin:/usr/bin",
                 "bash",
                 "-c",
@@ -82,9 +82,9 @@ class BuildAgentCmdTests(unittest.TestCase):
         )
 
     def test_single_user_fallback_defaults_when_home_and_path_missing(self):
-        cfg = _make_cfg("/tmp/sandbox", agent_user="")
+        cfg = _make_cfg("/srv/sandbox", agent_user="")
         with mock.patch.dict(sandbox.os.environ, {}, clear=True):
-            cmd = sandbox._build_agent_cmd(cfg, "true", "/tmp/work")
+            cmd = sandbox._build_agent_cmd(cfg, "true", "/workspace/work")
 
         self.assertEqual(
             cmd,
@@ -95,21 +95,21 @@ class BuildAgentCmdTests(unittest.TestCase):
                 "PATH=/usr/bin:/bin",
                 "bash",
                 "-c",
-                "cd /tmp/work && true",
+                "cd /workspace/work && true",
             ],
         )
 
     def test_agent_user_requires_root(self):
-        cfg = _make_cfg("/tmp/sandbox", agent_user="lane-agent")
+        cfg = _make_cfg("/srv/sandbox", agent_user="lane-agent")
         with (
             mock.patch.object(sandbox.os, "geteuid", return_value=1000),
             self.assertRaises(Rejected) as ctx,
         ):
-            sandbox._build_agent_cmd(cfg, "true", "/tmp/work")
+            sandbox._build_agent_cmd(cfg, "true", "/workspace/work")
         self.assertEqual(ctx.exception.code, "agent_user_requires_root")
 
     def test_agent_user_as_root_without_offline_or_socket(self):
-        cfg = _make_cfg("/tmp/sandbox", agent_user="lane-agent")
+        cfg = _make_cfg("/srv/sandbox", agent_user="lane-agent")
         with (
             mock.patch.object(sandbox.os, "geteuid", return_value=0),
             mock.patch.object(
@@ -119,7 +119,7 @@ class BuildAgentCmdTests(unittest.TestCase):
                 sandbox.os.path, "exists", return_value=False
             ) as exists_mock,
         ):
-            cmd = sandbox._build_agent_cmd(cfg, "echo ok", "/tmp/work dir")
+            cmd = sandbox._build_agent_cmd(cfg, "echo ok", "/workspace/work dir")
 
         exists_mock.assert_called_once_with(sandbox.SOCK)
         self.assertEqual(
@@ -138,12 +138,12 @@ class BuildAgentCmdTests(unittest.TestCase):
                 "TERM=dumb",
                 "bash",
                 "-c",
-                f"cd {shlex.quote('/tmp/work dir')} && echo ok",
+                f"cd {shlex.quote('/workspace/work dir')} && echo ok",
             ],
         )
 
     def test_agent_user_as_root_offline_wraps_unshare_net(self):
-        cfg = _make_cfg("/tmp/sandbox", agent_user="lane-agent")
+        cfg = _make_cfg("/srv/sandbox", agent_user="lane-agent")
         with (
             mock.patch.object(sandbox.os, "geteuid", return_value=0),
             mock.patch.object(
@@ -152,16 +152,16 @@ class BuildAgentCmdTests(unittest.TestCase):
             mock.patch.object(sandbox.os.path, "exists", return_value=False),
         ):
             cmd = sandbox._build_agent_cmd(
-                cfg, "python3 -V", "/tmp/work", offline=True
+                cfg, "python3 -V", "/workspace/work", offline=True
             )
 
         self.assertEqual(cmd[:2], ["unshare", "--net"])
         self.assertEqual(cmd[2:5], ["sudo", "-n", "-u"])
         self.assertEqual(cmd[5], "lane-agent")
-        self.assertEqual(cmd[-3:], ["bash", "-c", "cd /tmp/work && python3 -V"])
+        self.assertEqual(cmd[-3:], ["bash", "-c", "cd /workspace/work && python3 -V"])
 
     def test_agent_user_as_root_with_socket_wraps_unshare_mount(self):
-        cfg = _make_cfg("/tmp/sandbox", agent_user="lane-agent")
+        cfg = _make_cfg("/srv/sandbox", agent_user="lane-agent")
         with (
             mock.patch.object(sandbox.os, "geteuid", return_value=0),
             mock.patch.object(
@@ -171,7 +171,9 @@ class BuildAgentCmdTests(unittest.TestCase):
                 sandbox.os.path, "exists", return_value=True
             ) as exists_mock,
         ):
-            cmd = sandbox._build_agent_cmd(cfg, "echo ok", "/tmp/work", offline=False)
+            cmd = sandbox._build_agent_cmd(
+                cfg, "echo ok", "/workspace/work", offline=False
+            )
 
         exists_mock.assert_called_once_with(sandbox.SOCK)
         self.assertEqual(
