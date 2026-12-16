@@ -131,6 +131,26 @@ def _decode_response_body(resp, raw: bytes) -> bytes:
     return raw
 
 
+def _complete_pooled_response(
+    resp,
+    raw: bytes,
+    key: tuple[str, int],
+    conn,
+    evict,
+    pool=None,
+) -> tuple[int, bytes]:
+    try:
+        raw = _decode_response_body(resp, raw)
+    except (OSError, EOFError, zlib.error):
+        evict(key, conn)
+        raise
+    if _response_closes(resp):
+        evict(key, conn)
+    else:
+        _pool_map(pool)[key] = (conn, time.monotonic())
+    return resp.status, raw
+
+
 def _pooled_https_request(
     method: str,
     parsed,
@@ -169,16 +189,7 @@ def _pooled_https_request(
             if reused and can_retry_stale:
                 continue
             raise
-        try:
-            raw = _decode_response_body(resp, raw)
-        except (OSError, EOFError, zlib.error):
-            evict(key, conn)
-            raise
-        if _response_closes(resp):
-            evict(key, conn)
-        else:
-            _pool_map(pool)[key] = (conn, time.monotonic())
-        return resp.status, raw
+        return _complete_pooled_response(resp, raw, key, conn, evict, pool=pool)
     # Unreachable: loop either returns or raises on attempt 1 (reused=False).
     return 0, b""
 
