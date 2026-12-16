@@ -2,6 +2,7 @@
 
 import os
 import pathlib
+import shutil
 import stat
 import tempfile
 import types
@@ -437,6 +438,201 @@ class InsideAndSyncTests(unittest.TestCase):
             with self.assertRaises(Rejected) as ctx:
                 tree.apply_changes(src, dst, ["b.txt"], [])
             self.assertEqual(ctx.exception.code, "path_is_symlink")
+
+
+class TreeDiffEdgeCasesTests(unittest.TestCase):
+    """Verify lane.tree diff_trees and apply_changes edge cases."""
+
+    def _init_base_repo(self, root: str) -> None:
+        """Initialize the base sample git repository at root."""
+        _init_repo(
+            root,
+            {
+                "pkg/__init__.py": "",
+                "tests/__init__.py": "",
+                "pkg/m.py": "def double(x):\n    return x + x + 1\n",
+            },
+        )
+
+    def _agent_copy(self, d: str) -> tuple[str, str]:
+        """Initialize a base git repo and copy it into an agent directory."""
+        root = os.path.join(d, "clone")
+        agent = os.path.join(d, "agent")
+        self._init_base_repo(root)
+        tree.tree_copy(root, agent)
+        return root, agent
+
+    def test_refuses_symlinks_and_git_paths_from_the_agent(self):
+        """Reject symlinks and .git paths created in the agent tree."""
+        for plant in (
+            lambda a: os.symlink("/etc/passwd", os.path.join(a, "pkg/link")),
+            lambda a: os.makedirs(os.path.join(a, ".git/hooks")),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                root, agent = self._agent_copy(d)
+                plant(agent)
+                with self.assertRaises(Rejected):
+                    tree.diff_trees(agent, root)
+
+    def test_refuses_writes_through_a_symlinked_directory(self):
+        """Reject apply_changes writes through a symlinked destination directory."""
+        with tempfile.TemporaryDirectory() as d:
+            src, dst, outside = (os.path.join(d, x) for x in ("src", "dst", "outside"))
+            for x in (src, dst, outside):
+                os.makedirs(x)
+            os.makedirs(os.path.join(src, "pkg"))
+            pathlib.Path(src, "pkg/m.py").write_text("x", encoding="utf-8")
+            os.symlink(outside, os.path.join(dst, "pkg"))
+            with self.assertRaises(Rejected):
+                tree.apply_changes(src, dst, ["pkg/m.py"], [])
+            self.assertEqual(os.listdir(outside), [])
+
+    def test_reports_deleted_files(self):
+        """Report tracked files deleted from the agent copy."""
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self._agent_copy(d)
+            os.unlink(os.path.join(agent, "pkg/m.py"))
+            self.assertEqual(tree.diff_trees(agent, root), ([], ["pkg/m.py"]))
+
+    def test_detects_same_size_edit_with_forged_mtime(self):
+        """Detect same-size content edits even when mtime matches work tree."""
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self._agent_copy(d)
+            work_file = os.path.join(root, "pkg/m.py")
+            agent_file = os.path.join(agent, "pkg/m.py")
+            orig = pathlib.Path(work_file).read_bytes()
+            edited = orig.replace(b"+ 1", b"+ 2")
+            self.assertEqual(len(orig), len(edited))
+            pathlib.Path(agent_file).write_bytes(edited)
+            st = os.stat(work_file)
+            os.utime(agent_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual(tree.diff_trees(agent, root), (["pkg/m.py"], []))
+
+    def test_compares_multichunk_files_and_exact_chunk_multiples(self):
+        """Compare empty, exact-chunk-multiple, and multi-chunk binary files."""
+        chunk = tree._DIFF_CHUNK_SIZE
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "clone")
+            agent = os.path.join(d, "agent")
+            self._init_base_repo(root)
+            pathlib.Path(root, "pkg/empty.bin").write_bytes(b"")
+            pathlib.Path(root, "pkg/exact_64k.bin").write_bytes(b"a" * chunk)
+            pathlib.Path(root, "pkg/exact_128k_diff.bin").write_bytes(
+                b"b" * (2 * chunk)
+            )
+            pathlib.Path(root, "pkg/large_diff_start.bin").write_bytes(
+                b"c" * (3 * chunk + 17)
+            )
+            pathlib.Path(root, "pkg/large_same.bin").write_bytes(
+                b"d" * (3 * chunk + 17)
+            )
+            gitops.git(["add", "--all"], root)
+            gitops.git(
+                ["commit", "-q", "-m", "add binary fixtures"],
+                root,
+                ident=("Lane Test", "lane@example.com"),
+            )
+            tree.tree_copy(root, agent)
+
+            pathlib.Path(agent, "pkg/exact_128k_diff.bin").write_bytes(
+                b"b" * (2 * chunk - 1) + b"x"
+            )
+            pathlib.Path(agent, "pkg/large_diff_start.bin").write_bytes(
+                b"z" + b"c" * (3 * chunk + 16)
+            )
+            self.assertEqual(
+                tree.diff_trees(agent, root),
+                (["pkg/exact_128k_diff.bin", "pkg/large_diff_start.bin"], []),
+            )
+
+    def test_size_mismatch_fast_path_skips_reading_bytes(self):
+        """Skip byte-level comparison when file sizes differ or files are new."""
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self._agent_copy(d)
+            pathlib.Path(agent, "pkg/m.py").write_text("short\n", encoding="utf-8")
+            pathlib.Path(agent, "pkg/new.py").write_text("new\n", encoding="utf-8")
+            with mock.patch.object(
+                tree, "_files_equal", wraps=tree._files_equal
+            ) as spy:
+                changed, deleted = tree.diff_trees(agent, root)
+            self.assertEqual((changed, deleted), (["pkg/m.py", "pkg/new.py"], []))
+            # pkg/__init__.py and tests/__init__.py are 0 bytes, pkg/m.py differs in
+            # size, and pkg/new.py is new: none of them require byte comparison.
+            spy.assert_not_called()
+
+    def test_marks_file_changed_when_work_has_directory_at_same_path(self):
+        """Mark path changed and nested files deleted when directory becomes a file."""
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self._agent_copy(d)
+            shutil.rmtree(os.path.join(agent, "pkg"))
+            pathlib.Path(agent, "pkg").write_text(
+                "now a regular file\n", encoding="utf-8"
+            )
+            self.assertEqual(
+                tree.diff_trees(agent, root),
+                (["pkg"], ["pkg/__init__.py", "pkg/m.py"]),
+            )
+
+    def test_refuses_hard_links_special_files_and_symlinked_dirs(self):
+        """Reject hard links, symlinked directories, FIFOs, and .git files."""
+        plants = (
+            lambda a: os.link(
+                os.path.join(a, "pkg/m.py"), os.path.join(a, "pkg/hard.py")
+            ),
+            lambda a: os.symlink(
+                os.path.join(a, "pkg"), os.path.join(a, "pkg_link")
+            ),
+            lambda a: os.mkfifo(os.path.join(a, "pkg/pipe")),
+            lambda a: pathlib.Path(a, "pkg/.git").write_text(
+                "gitdir: /tmp", encoding="utf-8"
+            ),
+        )
+        for plant in plants:
+            with tempfile.TemporaryDirectory() as d:
+                root, agent = self._agent_copy(d)
+                plant(agent)
+                with self.assertRaises(Rejected):
+                    tree.diff_trees(agent, root)
+
+    def test_skips_regular_pyc_but_rejects_linked_pyc(self):
+        """Ignore regular bytecode files while rejecting symlinked/hardlinked ones."""
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self._agent_copy(d)
+            pathlib.Path(agent, "pkg/m.pyc").write_bytes(b"\x00\x01")
+            pathlib.Path(agent, "pkg/m.pyo").write_bytes(b"\x00\x02")
+            self.assertEqual(tree.diff_trees(agent, root), ([], []))
+
+        for plant in (
+            lambda a: os.symlink(
+                os.path.join(a, "pkg/m.py"), os.path.join(a, "pkg/evil.pyc")
+            ),
+            lambda a: os.link(
+                os.path.join(a, "pkg/m.py"), os.path.join(a, "pkg/evil.pyo")
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                root, agent = self._agent_copy(d)
+                plant(agent)
+                with self.assertRaises(Rejected):
+                    tree.diff_trees(agent, root)
+
+    def test_lstats_each_agent_file_once(self):
+        """Verify diff_trees calls os.lstat once per agent file."""
+        with tempfile.TemporaryDirectory() as d:
+            root, agent = self._agent_copy(d)
+            real_lstat = os.lstat
+            counts = {}
+
+            def counting_lstat(path, *args, **kwargs):
+                """Count os.lstat invocations per path."""
+                counts[path] = counts.get(path, 0) + 1
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(tree.os, "lstat", side_effect=counting_lstat):
+                self.assertEqual(tree.diff_trees(agent, root), ([], []))
+
+            for rel in ("pkg/__init__.py", "pkg/m.py", "tests/__init__.py"):
+                self.assertEqual(counts.get(os.path.join(agent, rel)), 1, rel)
 
 
 class SandboxBoundaryTests(unittest.TestCase):
