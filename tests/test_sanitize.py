@@ -1,6 +1,7 @@
-"""Unit tests for lane.sanitize text sanitization helpers and re-exports."""
+"""Unit tests for lane.sanitize text sanitization helpers and module boundaries."""
 
 import unittest
+import unittest.mock
 
 from lane import github, sanitize, tick
 
@@ -140,17 +141,49 @@ class VisibleText(unittest.TestCase):
         )
 
 
-class BackwardsCompatReexportsTests(unittest.TestCase):
-    """Verify lane.tick and lane.github keep backwards-compatible re-exports."""
+class SanitizeBoundaryTests(unittest.TestCase):
+    """Verify lane.tick re-export and lane.github sanitize boundary."""
 
     def test_tick_reexports_visible(self):
+        """lane.tick continues to expose sanitize.visible."""
         self.assertIs(tick.visible, sanitize.visible)
-        self.assertEqual(tick.visible("hi <!-- secret --> there"), "hi  there")
+        self.assertEqual(tick.visible("hi <!-- hidden --> there"), "hi  there")
 
-    def test_github_reexports_hidden_and_hidden_markup(self):
-        self.assertIs(github.HIDDEN, sanitize.HIDDEN)
-        self.assertIs(github._hidden_markup, sanitize.hidden_markup)
-        self.assertIsNotNone(github._hidden_markup("<!-- hidden -->"))
+    def test_github_does_not_expose_retired_sanitize_reexports(self):
+        """Retired sanitize symbols HIDDEN and _hidden_markup are absent on github."""
+        for name in ("HIDDEN", "_hidden_markup"):
+            with self.subTest(symbol=name):
+                self.assertFalse(hasattr(github, name))
+
+    def test_patching_sanitize_hidden_markup_intercepts_github_check_trust(self):
+        """Patching lane.sanitize.hidden_markup intercepts GitHub.check_trust."""
+        gh = github.GitHub("https://api.example", "o/r")
+        issue = {
+            "lastEditedAt": None,
+            "title": "Fix bug",
+            "body": "Clean body",
+            "bodyText": "Clean body",
+            "timelineItems": {
+                "nodes": [
+                    {
+                        "createdAt": "2026-11-29T10:00:00Z",
+                        "label": {"name": "lane:sprite"},
+                        "actor": {"login": "maintainer"},
+                    }
+                ]
+            },
+        }
+        gh.call = lambda method, path, body=None, auth="": (
+            {"data": {"repository": {"issue": issue}}}
+            if path == "/graphql"
+            else {"permission": "write"}
+        )
+        with unittest.mock.patch.object(
+            sanitize, "hidden_markup", return_value="patched markup check"
+        ):
+            reason, visible = gh.check_trust(1, "lane:sprite")
+        self.assertEqual(reason, "patched markup check")
+        self.assertIsNone(visible)
 
 
 if __name__ == "__main__":

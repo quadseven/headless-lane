@@ -11,18 +11,8 @@ import time
 import urllib.parse
 import urllib.request
 
-from . import http_pool
+from . import http_pool, sanitize, trust
 from .errors import GitHubAPIError, GitHubRequestError
-from .sanitize import HIDDEN  # noqa: F401 - re-exported for backwards compatibility
-from .sanitize import hidden_markup as _hidden_markup
-from .trust import (
-    TRUST_FIELDS as _TRUST_FIELDS,
-    build_batch_queries,
-    build_single_query,
-    edited_after as _edited_after,
-    evaluate_trust,
-    graphql_repository as _graphql_repository,
-)
 
 
 def _b64url(data: bytes) -> str:
@@ -138,12 +128,12 @@ class GitHub:
             issue = self._trust_views.pop(number)
         else:
             issue = self._trust_view(number)
-        return evaluate_trust(
+        return trust.evaluate_trust(
             issue,
             label,
             self._labeller_reason,
-            hidden_markup=_hidden_markup,
-            edited_after_fn=_edited_after,
+            hidden_markup=sanitize.hidden_markup,
+            edited_after_fn=trust.edited_after,
         )
 
     def untrusted_reason(self, number: int, label: str):
@@ -158,7 +148,7 @@ class GitHub:
 
     def prefetch_trust_views(self, numbers):
         """Batch up to 10 validated issue trust views per GraphQL call."""
-        batches = build_batch_queries(numbers, fields=_TRUST_FIELDS)
+        batches = trust.build_batch_queries(numbers, fields=trust.TRUST_FIELDS)
         if not batches:
             return
         owner, name = self.repo.split("/")
@@ -168,19 +158,19 @@ class GitHub:
                 "/graphql",
                 body={"query": query, "variables": {"o": owner, "n": name}},
             )
-            repo = _graphql_repository(data)
+            repo = trust.graphql_repository(data)
             for alias, num in aliases:
                 self._trust_views[num] = repo.get(alias)
 
     def _trust_view(self, number: int):
         owner, name = self.repo.split("/")
-        query = build_single_query(fields=_TRUST_FIELDS)
+        query = trust.build_single_query(fields=trust.TRUST_FIELDS)
         data = self.call(
             "POST",
             "/graphql",
             body={"query": query, "variables": {"o": owner, "n": name, "i": number}},
         )
-        return _graphql_repository(data).get("issue")
+        return trust.graphql_repository(data).get("issue")
 
     def _labeller_reason(self, event):
         actor = (event.get("actor") or {}).get("login", "")
