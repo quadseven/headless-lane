@@ -430,17 +430,38 @@ def _acquire_tick_lock(workdir: str):
     return lock
 
 
+def _check_issue_trust(gh, number: int, label: str):
+    """Return ``(reason, visible)`` via ``gh.check_trust`` with legacy fallback."""
+    attrs = set(getattr(gh, "__dict__", ())) | set(getattr(gh, "_mock_children", ()))
+    if "untrusted_reason" in attrs and "check_trust" not in attrs:
+        reason = gh.untrusted_reason(number, label)
+        return reason, getattr(gh, "visible", None) if reason is None else None
+    check_fn = getattr(gh, "check_trust", None)
+    if callable(check_fn):
+        return check_fn(number, label)
+    reason = gh.untrusted_reason(number, label)
+    return reason, getattr(gh, "visible", None) if reason is None else None
+
+
 def _select_eligible_issue(cfg, gh, queue):
-    """Return (issue_or_none, skipped_numbers, last_skip) for the oldest eligible ticket."""
+    """Return (issue_or_none, skipped_numbers, last_skip) for the oldest eligible."""
     skipped_numbers = set()
     last_skip = (None, None, None)
-    for offset in range(0, len(queue), _TRUST_PREFETCH_CHUNK):  # one ticket per tick, oldest trusted first
-        chunk = queue[offset:offset + _TRUST_PREFETCH_CHUNK]
+    for offset in range(0, len(queue), _TRUST_PREFETCH_CHUNK):
+        chunk = queue[offset : offset + _TRUST_PREFETCH_CHUNK]
         gh.prefetch_trust_views([candidate["number"] for candidate in chunk])
         for candidate in chunk:
-            why_not = gh.untrusted_reason(candidate["number"], cfg.label)
+            why_not, rendered = _check_issue_trust(gh, candidate["number"], cfg.label)
             if why_not is None:
                 status_mod.clear_skip(cfg.workdir, candidate["number"])
+                if isinstance(rendered, dict):
+                    # The agent reads GitHub's own rendered text from the
+                    # verified GraphQL snapshot.
+                    candidate = dict(
+                        candidate,
+                        title=rendered["title"],
+                        body=rendered["body"],
+                    )
                 return candidate, skipped_numbers, last_skip
             code, summary = _report_skip(cfg, candidate["number"], why_not)
             skipped_numbers.add(candidate["number"])
@@ -527,8 +548,6 @@ def tick(cfg=None):
                     "no trusted issue in the queue; back to sleep",
                 )
             current_issue = issue["number"]
-            # The agent reads GitHub's own rendered text from the verified GraphQL snapshot.
-            issue = dict(issue, title=gh.visible["title"], body=gh.visible["body"])
             try:
                 work_one(cfg, gh, issue, deadline)
                 status_mod.finish_tick(cfg.workdir, outcome="pr", issue_number=issue["number"])

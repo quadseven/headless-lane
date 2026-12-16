@@ -647,5 +647,86 @@ class AppToken(unittest.TestCase):
             self.assertEqual(rc, 0, out + err)
 
 
+class GitHubTrustCheck(unittest.TestCase):
+    """Tests for GitHub.visible initialization, check_trust, and compatibility."""
+
+    def _issue_view(
+        self,
+        *,
+        title="Rendered title",
+        body="Plain body",
+        body_text="Rendered body",
+        edited_at=None,
+        actor="maintainer",
+    ):
+        """Build a GraphQL issue trust view payload."""
+        return {
+            "lastEditedAt": edited_at,
+            "title": title,
+            "body": body,
+            "bodyText": body_text,
+            "timelineItems": {
+                "nodes": [
+                    {
+                        "createdAt": "2026-11-29T10:00:00Z",
+                        "label": {"name": "lane:sprite"},
+                        "actor": {"login": actor},
+                    }
+                ]
+            },
+        }
+
+    def _client(self, issue_view, permission="write"):
+        """Build a GitHub client stubbing GraphQL and collaborator permission."""
+        gh = GitHub("https://api.example", "o/r")
+
+        def call(method, path, body=None, auth=""):
+            if path == "/graphql":
+                return {"data": {"repository": {"issue": issue_view}}}
+            return {"permission": permission}
+
+        gh.call = call
+        return gh
+
+    def test_init_sets_visible_to_none(self):
+        """GitHub.__init__ initializes self.visible to None."""
+        gh = GitHub("https://api.example", "o/r")
+        self.assertIsNone(gh.visible)
+
+    def test_check_trust_returns_visible_dict_without_mutating_attribute(self):
+        """check_trust returns (None, visible) without mutating gh.visible."""
+        gh = self._client(self._issue_view())
+        reason, rendered = gh.check_trust(7, "lane:sprite")
+        self.assertIsNone(reason)
+        self.assertEqual(
+            rendered, {"title": "Rendered title", "body": "Rendered body"}
+        )
+        self.assertIsNone(gh.visible)
+
+    def test_check_trust_returns_reason_and_none_on_rejected_issue(self):
+        """check_trust returns (reason, None) when an issue fails verification."""
+        edited = self._issue_view(edited_at="2026-11-29T11:00:00Z")
+        gh = self._client(edited)
+        reason, rendered = gh.check_trust(8, "lane:sprite")
+        self.assertEqual(reason, "edited after it was labelled")
+        self.assertIsNone(rendered)
+        self.assertIsNone(gh.visible)
+
+    def test_untrusted_reason_remains_backward_compatible(self):
+        """untrusted_reason sets gh.visible on success and keeps it None on failure."""
+        gh_ok = self._client(
+            self._issue_view(title="Compat title", body_text="Compat body")
+        )
+        self.assertIsNone(gh_ok.untrusted_reason(9, "lane:sprite"))
+        self.assertEqual(
+            gh_ok.visible, {"title": "Compat title", "body": "Compat body"}
+        )
+
+        gh_bad = self._client(self._issue_view(), permission="read")
+        reason = gh_bad.untrusted_reason(10, "lane:sprite")
+        self.assertEqual(reason, "labelled by maintainer, who has no write access")
+        self.assertIsNone(gh_bad.visible)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -446,6 +446,99 @@ class TickHelpers(unittest.TestCase):
             self.assertIsNone(state["last"]["issue_number"])
             self.assertEqual(state["last"]["reason_code"], "internal_error")
 
+    def test_select_eligible_issue_uses_check_trust_without_visible_attr(self):
+        """_select_eligible_issue consumes check_trust without reading gh.visible."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            queue = [
+                {"number": 1, "title": "Raw 1", "body": "Raw body 1"},
+                {"number": 2, "title": "Raw 2", "body": "Raw body 2"},
+            ]
+
+            class _StubGitHub:
+                """Minimal stub exposing only prefetch_trust_views and check_trust."""
+
+                def __init__(self):
+                    """Record calls made during selection."""
+                    self.prefetched = []
+                    self.checked = []
+
+                def prefetch_trust_views(self, numbers):
+                    """Record prefetched issue numbers."""
+                    self.prefetched.append(list(numbers))
+
+                def check_trust(self, number, label):
+                    """Reject #1 and return rendered text for #2."""
+                    self.checked.append((number, label))
+                    if number == 1:
+                        return "edited after it was labelled", None
+                    return None, {"title": "Verified 2", "body": "Verified body 2"}
+
+            gh = _StubGitHub()
+            with (
+                unittest.mock.patch.object(tick.report, "send"),
+                unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()),
+            ):
+                issue, skipped, last_skip = tick._select_eligible_issue(cfg, gh, queue)
+
+            self.assertEqual(gh.prefetched, [[1, 2]])
+            self.assertEqual(gh.checked, [(1, cfg.label), (2, cfg.label)])
+            self.assertEqual(
+                issue,
+                {"number": 2, "title": "Verified 2", "body": "Verified body 2"},
+            )
+            self.assertEqual(skipped, {1})
+            self.assertEqual(last_skip[0], 1)
+
+    def test_tick_passes_verified_text_from_check_trust_without_gh_visible(self):
+        """tick() passes verified title and body from check_trust, not gh.visible."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            raw_issue = {
+                "number": 18,
+                "title": "Raw title",
+                "body": "Raw body",
+                "html_url": "https://example.com/o/r/issues/18",
+            }
+
+            class _StubGitHub:
+                """Minimal stub with check_trust and no visible attribute."""
+
+                def mint(self, app_id, installation_id, key_path):
+                    """No-op mint."""
+                    return "minted"
+
+                def queue(self, label, claimed_label):
+                    """Return a single queued issue."""
+                    return [raw_issue]
+
+                def prefetch_trust_views(self, numbers):
+                    """No-op prefetch."""
+
+                def check_trust(self, number, label):
+                    """Return explicit verified rendered text."""
+                    return None, {
+                        "title": "GraphQL title",
+                        "body": "GraphQL body",
+                    }
+
+            stub_gh = _StubGitHub()
+            with (
+                unittest.mock.patch.object(tick, "GitHub", return_value=stub_gh),
+                unittest.mock.patch.object(
+                    tick, "work_one", return_value={"number": 201}
+                ) as work_one,
+            ):
+                outcome = tick.tick(cfg)
+
+            self.assertEqual(outcome, "pr")
+            work_one.assert_called_once()
+            passed_issue = work_one.call_args.args[2]
+            self.assertEqual(passed_issue["number"], 18)
+            self.assertEqual(passed_issue["title"], "GraphQL title")
+            self.assertEqual(passed_issue["body"], "GraphQL body")
+            self.assertFalse(hasattr(stub_gh, "visible"))
+
 
 if __name__ == "__main__":
     unittest.main()
