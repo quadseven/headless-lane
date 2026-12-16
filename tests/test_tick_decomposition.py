@@ -299,6 +299,177 @@ class WorkOneHelpers(unittest.TestCase):
             self.assertEqual(pr, {"number": 77})
             self.assertEqual(order, ["claim", "prepare", "agent", "verify", "publish"])
 
+    def _seed_workspace_dirs(self, base_dir: str, cfg, issue_number: int):
+        """Create temporary work, agent_dir, and snap directories with sample files."""
+        work = os.path.join(base_dir, f"issue-{issue_number}")
+        agent_dir = os.path.join(cfg.sandbox, f"issue-{issue_number}")
+        snap = work + ".snap"
+        os.makedirs(os.path.join(work, "kitchen"))
+        os.makedirs(os.path.join(agent_dir, "kitchen"))
+        os.makedirs(os.path.join(snap, "kitchen"))
+        os.makedirs(os.path.join(snap, "tests"))
+        pathlib.Path(work, "kitchen/a.py").write_bytes(b"x = 0\n")
+        pathlib.Path(agent_dir, "kitchen/a.py").write_bytes(b"x = 1\n")
+        pathlib.Path(snap, "kitchen/a.py").write_bytes(b"x = 1\n")
+        pathlib.Path(snap, "tests/test_a.py").write_bytes(b"pass\n")
+        return work, agent_dir, snap
+
+    def test_verify_and_build_pr_body_cleans_agent_dir_when_snapshot_raises(self):
+        """_verify_and_build_pr_body removes agent_dir even if snapshot() raises."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            work, agent_dir, _snap = self._seed_workspace_dirs(d, cfg, 41)
+            err = RuntimeError("snapshot failed")
+
+            with (
+                unittest.mock.patch.object(tick, "snapshot", side_effect=err),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                tick._verify_and_build_pr_body(
+                    cfg, 41, work, agent_dir, json.dumps(VALID_PLAN), deadline=600.0
+                )
+
+            self.assertIs(ctx.exception, err)
+            self.assertFalse(os.path.exists(agent_dir))
+
+    def test_prepare_workspace_cleans_partial_dirs_on_failure(self):
+        """_prepare_workspace removes work and agent_dir if preparation fails."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d, LANE_AGENT_USER="lane-agent")
+            gh = unittest.mock.Mock()
+            gh.default_branch.return_value = "main"
+            work = os.path.join(d, "issue-42")
+            agent_dir = os.path.join(cfg.sandbox, "issue-42")
+            err = OSError("chown failed")
+
+            def fake_git(args, cwd, **_kwargs):
+                """Simulate clone creating the work directory."""
+                if args and args[0] == "clone":
+                    os.makedirs(work, exist_ok=True)
+                    pathlib.Path(work, "sample.txt").write_bytes(b"data\n")
+
+            def fake_copy(_src, dst):
+                """Simulate tree_copy creating the agent directory."""
+                os.makedirs(dst, exist_ok=True)
+                pathlib.Path(dst, "sample.txt").write_bytes(b"data\n")
+
+            with (
+                unittest.mock.patch.object(tick, "git", side_effect=fake_git),
+                unittest.mock.patch.object(tick, "tree_copy", side_effect=fake_copy),
+                unittest.mock.patch.object(
+                    tick.subprocess, "run", side_effect=err
+                ),
+                self.assertRaises(OSError) as ctx,
+            ):
+                tick._prepare_workspace(cfg, gh, 42)
+
+            self.assertIs(ctx.exception, err)
+            self.assertFalse(os.path.exists(work))
+            self.assertFalse(os.path.exists(agent_dir))
+
+    def test_work_one_cleans_workspace_dirs_on_success(self):
+        """work_one removes agent_dir, work, and snap on normal completion."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            gh = unittest.mock.Mock()
+            issue = {
+                "number": 43,
+                "title": "Clean dirs",
+                "html_url": "https://example.com/43",
+            }
+            work, agent_dir, snap = self._seed_workspace_dirs(d, cfg, 43)
+            prep = (work, agent_dir, "main", "https://r", "lane/issue-43")
+            expected_pr = {"number": 88}
+
+            with (
+                unittest.mock.patch.object(tick, "_claim_issue"),
+                unittest.mock.patch.object(
+                    tick, "_prepare_workspace", return_value=prep
+                ),
+                unittest.mock.patch.object(
+                    tick, "_run_agent_phase", return_value=json.dumps(VALID_PLAN)
+                ),
+                unittest.mock.patch.object(
+                    tick, "_verify_and_build_pr_body", return_value="pr-body"
+                ),
+                unittest.mock.patch.object(
+                    tick, "_publish_pull_request", return_value=expected_pr
+                ),
+            ):
+                pr = tick.work_one(cfg, gh, issue, deadline=9999.0)
+
+            self.assertEqual(pr, expected_pr)
+            self.assertFalse(os.path.exists(agent_dir))
+            self.assertFalse(os.path.exists(work))
+            self.assertFalse(os.path.exists(snap))
+
+    def test_work_one_cleans_workspace_dirs_on_phase_failures(self):
+        """work_one removes agent_dir, work, and snap when any phase raises."""
+        failure_cases = (
+            ("_run_agent_phase", RuntimeError("agent phase failed")),
+            ("snapshot", OSError("snapshot failed")),
+            (
+                "prove_red_green",
+                tick.Rejected("red/green failed", code="missing_tests"),
+            ),
+            ("_publish_pull_request", RuntimeError("publish failed")),
+        )
+
+        for target, err in failure_cases:
+            with (
+                self.subTest(failing_target=target),
+                tempfile.TemporaryDirectory() as d,
+            ):
+                cfg = _make_cfg(d)
+                gh = unittest.mock.Mock()
+                issue = {
+                    "number": 44,
+                    "title": "Clean on failure",
+                    "html_url": "https://example.com/44",
+                }
+                work, agent_dir, snap = self._seed_workspace_dirs(d, cfg, 44)
+                prep = (work, agent_dir, "main", "https://r", "lane/issue-44")
+                changed = ["kitchen/a.py", "tests/test_a.py"]
+
+                patches = {
+                    "_run_agent_phase": {"return_value": json.dumps(VALID_PLAN)},
+                    "snapshot": {"return_value": (changed, [])},
+                    "prove_red_green": {"return_value": None},
+                    "_publish_pull_request": {"return_value": {"number": 89}},
+                }
+                patches[target] = {"side_effect": err}
+
+                with (
+                    unittest.mock.patch.object(tick, "_claim_issue"),
+                    unittest.mock.patch.object(
+                        tick, "_prepare_workspace", return_value=prep
+                    ),
+                    unittest.mock.patch.object(
+                        tick, "_run_agent_phase", **patches["_run_agent_phase"]
+                    ),
+                    unittest.mock.patch.object(tick, "snapshot", **patches["snapshot"]),
+                    unittest.mock.patch.object(
+                        tick, "prove_red_green", **patches["prove_red_green"]
+                    ),
+                    unittest.mock.patch.object(tick, "sync_back"),
+                    unittest.mock.patch.object(
+                        tick, "changed_files", return_value=changed
+                    ),
+                    unittest.mock.patch.object(tick.report, "send"),
+                    unittest.mock.patch.object(
+                        tick,
+                        "_publish_pull_request",
+                        **patches["_publish_pull_request"],
+                    ),
+                    self.assertRaises(type(err)) as ctx,
+                ):
+                    tick.work_one(cfg, gh, issue, deadline=9999.0)
+
+                self.assertIs(ctx.exception, err)
+                self.assertFalse(os.path.exists(agent_dir))
+                self.assertFalse(os.path.exists(work))
+                self.assertFalse(os.path.exists(snap))
+
 
 class TickHelpers(unittest.TestCase):
     def test_acquire_tick_lock_succeeds_and_returns_none_when_contended(self):

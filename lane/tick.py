@@ -283,24 +283,29 @@ def _prepare_workspace(cfg, gh, issue_number: int) -> tuple[str, str, str, str, 
     # The lane's clone: root-owned, the only place git ever runs.
     status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="cloning")
     work = os.path.join(cfg.workdir, f"issue-{issue_number}")
+    agent_dir = os.path.join(cfg.sandbox, f"issue-{issue_number}")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(cfg.workdir, exist_ok=True)
-    base = gh.default_branch()
-    remote = f"https://github.com/{cfg.repo}.git"
-    git(
-        ["clone", "--quiet", "--depth", "50", "--branch", base, remote, work],
-        cfg.workdir,
-        token=gh.token,
-    )
-    branch = f"lane/issue-{issue_number}"
-    git(["switch", "-c", branch], work)
+    try:
+        base = gh.default_branch()
+        remote = f"https://github.com/{cfg.repo}.git"
+        git(
+            ["clone", "--quiet", "--depth", "50", "--branch", base, remote, work],
+            cfg.workdir,
+            token=gh.token,
+        )
+        branch = f"lane/issue-{issue_number}"
+        git(["switch", "-c", branch], work)
 
-    # The agent's copy: plain files, no .git, owned by the agent user.
-    os.makedirs(cfg.sandbox, exist_ok=True)
-    agent_dir = os.path.join(cfg.sandbox, f"issue-{issue_number}")
-    tree_copy(work, agent_dir)
-    if cfg.agent_user:
-        subprocess.run(["chown", "-R", cfg.agent_user, agent_dir], check=True)
+        # The agent's copy: plain files, no .git, owned by the agent user.
+        os.makedirs(cfg.sandbox, exist_ok=True)
+        tree_copy(work, agent_dir)
+        if cfg.agent_user:
+            subprocess.run(["chown", "-R", cfg.agent_user, agent_dir], check=True)
+    except BaseException:
+        shutil.rmtree(agent_dir, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
+        raise
     return work, agent_dir, base, remote, branch
 
 
@@ -329,8 +334,10 @@ def _verify_and_build_pr_body(
     """Snapshot, verify red/green, sync back, render PR body, and scan for secrets."""
     status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="verifying")
     snap = work + ".snap"
-    changed, deleted = snapshot(agent_dir, work, snap)  # agent processes are reaped
-    shutil.rmtree(agent_dir, ignore_errors=True)
+    try:
+        changed, deleted = snapshot(agent_dir, work, snap)  # agent processes are reaped
+    finally:
+        shutil.rmtree(agent_dir, ignore_errors=True)
     tests, other = split_changes(changed + deleted, deleted)
     prove_red_green(cfg, work, snap, changed, deleted, tests, min(300, _time_left(deadline)))
     report.send(
@@ -400,10 +407,24 @@ def _publish_pull_request(
 def work_one(cfg, gh, issue, deadline):
     issue_number = issue["number"]
     _claim_issue(cfg, gh, issue)
-    work, agent_dir, base, remote, branch = _prepare_workspace(cfg, gh, issue_number)
-    plan_text = _run_agent_phase(cfg, agent_dir, issue, deadline)
-    body = _verify_and_build_pr_body(cfg, issue_number, work, agent_dir, plan_text, deadline)
-    return _publish_pull_request(cfg, gh, issue, work, base, remote, branch, body)
+    work = None
+    agent_dir = None
+    try:
+        work, agent_dir, base, remote, branch = _prepare_workspace(
+            cfg, gh, issue_number
+        )
+        plan_text = _run_agent_phase(cfg, agent_dir, issue, deadline)
+        body = _verify_and_build_pr_body(
+            cfg, issue_number, work, agent_dir, plan_text, deadline
+        )
+        return _publish_pull_request(
+            cfg, gh, issue, work, base, remote, branch, body
+        )
+    finally:
+        snap = work + ".snap" if work else None
+        for path in (agent_dir, snap, work):
+            if path:
+                shutil.rmtree(path, ignore_errors=True)
 
 
 def _report_skip(cfg, issue_number: int, raw_reason: str) -> tuple[str, str]:
