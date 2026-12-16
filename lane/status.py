@@ -26,15 +26,29 @@ def status_path(workdir: str) -> str:
     return os.path.join(workdir, STATUS_FILENAME)
 
 
+def _empty_active() -> dict:
+    return {
+        "issue_number": None,
+        "stage": None,
+        "started_at": None,
+        "last_heartbeat_at": None,
+    }
+
+
+def _resolve_reason(reason_code) -> tuple[str | None, str | None]:
+    if reason_code in reasons.FAILURE_REASONS:
+        return reason_code, reasons.FAILURE_REASONS[reason_code]
+    if reason_code in reasons.SKIP_REASONS:
+        return reason_code, reasons.SKIP_REASONS[reason_code]
+    if reason_code is not None:
+        return "internal_error", reasons.FAILURE_REASONS["internal_error"]
+    return None, None
+
+
 def _default_state() -> dict:
     return {
         "busy": False,
-        "active": {
-            "issue_number": None,
-            "stage": None,
-            "started_at": None,
-            "last_heartbeat_at": None,
-        },
+        "active": _empty_active(),
         "last": {
             "outcome": None,
             "issue_number": None,
@@ -160,28 +174,11 @@ def finish_tick(
     reason_summary=None,
 ) -> dict:
     now = utc_now()
-    safe_code = None
-    safe_summary = None
-    if reason_code in reasons.FAILURE_REASONS:
-        safe_code = reason_code
-        safe_summary = reasons.FAILURE_REASONS[reason_code]
-    elif reason_code in reasons.SKIP_REASONS:
-        safe_code = reason_code
-        safe_summary = reasons.SKIP_REASONS[reason_code]
-    elif reason_code is not None:
-        safe_code = "internal_error"
-        safe_summary = reasons.FAILURE_REASONS["internal_error"]
-    elif reason_summary is not None:
-        safe_summary = None
+    safe_code, safe_summary = _resolve_reason(reason_code)
     with _lock:
         state = _load_unlocked(workdir)
         state["busy"] = False
-        state["active"] = {
-            "issue_number": None,
-            "stage": None,
-            "started_at": None,
-            "last_heartbeat_at": None,
-        }
+        state["active"] = _empty_active()
         state["last"] = {
             "outcome": outcome,
             "issue_number": issue_number,
