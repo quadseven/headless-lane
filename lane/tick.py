@@ -423,6 +423,22 @@ def _acquire_tick_lock(workdir: str):
     return lock
 
 
+def _evaluate_candidate(cfg, gh, candidate) -> tuple[dict | None, str | None]:
+    """Validate candidate trust and rendered payload, returning (eligible, why_not)."""
+    why_not, rendered = gh.check_trust(candidate["number"], cfg.label)
+    if why_not is not None:
+        return None, why_not
+    if (
+        not isinstance(rendered, dict)
+        or not isinstance(rendered.get("title"), str)
+        or not isinstance(rendered.get("body"), str)
+    ):
+        return None, "verified issue missing rendered title/body"
+    # The agent reads GitHub's own rendered text from the
+    # verified GraphQL snapshot.
+    return dict(candidate, title=rendered["title"], body=rendered["body"]), None
+
+
 def _select_eligible_issue(cfg, gh, queue):
     """Return (issue_or_none, skipped_numbers, last_skip) for the oldest eligible."""
     skipped_numbers = set()
@@ -431,24 +447,10 @@ def _select_eligible_issue(cfg, gh, queue):
         chunk = queue[offset : offset + _TRUST_PREFETCH_CHUNK]
         gh.prefetch_trust_views([candidate["number"] for candidate in chunk])
         for candidate in chunk:
-            why_not, rendered = gh.check_trust(candidate["number"], cfg.label)
-            if why_not is None:
-                if (
-                    not isinstance(rendered, dict)
-                    or not isinstance(rendered.get("title"), str)
-                    or not isinstance(rendered.get("body"), str)
-                ):
-                    why_not = "verified issue missing rendered title/body"
-                else:
-                    status_mod.clear_skip(cfg.workdir, candidate["number"])
-                    # The agent reads GitHub's own rendered text from the
-                    # verified GraphQL snapshot.
-                    candidate = dict(
-                        candidate,
-                        title=rendered["title"],
-                        body=rendered["body"],
-                    )
-                    return candidate, skipped_numbers, last_skip
+            eligible, why_not = _evaluate_candidate(cfg, gh, candidate)
+            if eligible is not None:
+                status_mod.clear_skip(cfg.workdir, candidate["number"])
+                return eligible, skipped_numbers, last_skip
             code, summary = _report_skip(cfg, candidate["number"], why_not)
             skipped_numbers.add(candidate["number"])
             last_skip = (candidate["number"], code, summary)

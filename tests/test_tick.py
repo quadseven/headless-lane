@@ -742,5 +742,85 @@ class TickDispatch(unittest.TestCase):
         self.assertEqual(sum(1 for _, p in calls if "/collaborators/" in p), 3)
 
 
+class EvaluateCandidateTests(unittest.TestCase):
+    """Direct unit tests for tick._evaluate_candidate."""
+
+    def test_valid_rendered_payload_returns_new_dict_without_mutating_input(self):
+        """Verified candidate returns a copy with rendered title/body and no skip."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            candidate = {
+                "number": 10,
+                "title": "Raw title",
+                "body": "Raw body",
+                "html_url": "https://example.com/owner/repo/issues/10",
+            }
+            snapshot = dict(candidate)
+            gh = unittest.mock.Mock()
+            gh.check_trust.return_value = (
+                None,
+                {"title": "Rendered title", "body": "Rendered body"},
+            )
+
+            eligible, why_not = tick._evaluate_candidate(cfg, gh, candidate)
+
+        gh.check_trust.assert_called_once_with(10, cfg.label)
+        self.assertIsNone(why_not)
+        self.assertIsNot(eligible, candidate)
+        self.assertEqual(
+            eligible,
+            {
+                "number": 10,
+                "title": "Rendered title",
+                "body": "Rendered body",
+                "html_url": "https://example.com/owner/repo/issues/10",
+            },
+        )
+        self.assertEqual(candidate, snapshot)
+
+    def test_rejected_candidate_returns_none_and_reason(self):
+        """Candidate failing check_trust returns (None, why_not)."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            candidate = {"number": 11, "title": "Raw", "body": "Body"}
+            gh = unittest.mock.Mock()
+            gh.check_trust.return_value = ("edited after it was labelled", None)
+
+            eligible, why_not = tick._evaluate_candidate(cfg, gh, candidate)
+
+        gh.check_trust.assert_called_once_with(11, cfg.label)
+        self.assertIsNone(eligible)
+        self.assertEqual(why_not, "edited after it was labelled")
+
+    def test_missing_or_invalid_rendered_payload_returns_skip_reason(self):
+        """Malformed rendered payloads return the missing rendered title/body reason."""
+        bad_payloads = (
+            ("none", None),
+            ("non_dict_str", "not a dict"),
+            ("non_dict_list", ["title", "body"]),
+            ("missing_title", {"body": "Rendered body"}),
+            ("non_str_title", {"title": 123, "body": "Rendered body"}),
+            ("none_title", {"title": None, "body": "Rendered body"}),
+            ("missing_body", {"title": "Rendered title"}),
+            ("non_str_body", {"title": "Rendered title", "body": 456}),
+            ("none_body", {"title": "Rendered title", "body": None}),
+        )
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            candidate = {"number": 12, "title": "Raw", "body": "Raw"}
+            for label, payload in bad_payloads:
+                with self.subTest(case=label):
+                    gh = unittest.mock.Mock()
+                    gh.check_trust.return_value = (None, payload)
+
+                    eligible, why_not = tick._evaluate_candidate(cfg, gh, candidate)
+
+                    gh.check_trust.assert_called_once_with(12, cfg.label)
+                    self.assertIsNone(eligible)
+                    self.assertEqual(
+                        why_not, "verified issue missing rendered title/body"
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
