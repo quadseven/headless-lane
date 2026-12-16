@@ -18,7 +18,6 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 
 from . import config as config_mod
@@ -39,6 +38,7 @@ from .gitops import (
     changed_files,
     git,
 )
+from .heartbeat import heartbeat
 from .sandbox import (
     _DIFF_CHUNK_SIZE,  # noqa: F401 - re-exported for backwards compatibility
     _files_equal,
@@ -86,37 +86,6 @@ def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout):
     return sandbox.prove_red_green(
         cfg, work, snap, changed, deleted, tests, timeout, runner=as_agent
     )
-
-
-@contextlib.contextmanager
-def heartbeat(cfg, issue_number: int, interval=None):
-    """Emit periodic heartbeat chat updates and refresh persisted heartbeat time."""
-    period = cfg.heartbeat_seconds if interval is None else interval
-    if period <= 0:
-        yield None
-        return
-    stop = threading.Event()
-    started = time.monotonic()
-
-    def beat():
-        while not stop.wait(period):
-            elapsed = int(time.monotonic() - started)
-            with contextlib.suppress(OSError):
-                status_mod.touch_heartbeat(cfg.workdir)
-            report.send(
-                cfg.report_url,
-                "heartbeat",
-                f"#{issue_number}: agent still working ({elapsed}s elapsed)",
-                cfg.repo,
-            )
-
-    t = threading.Thread(target=beat, daemon=True)
-    t.start()
-    try:
-        yield t
-    finally:
-        stop.set()
-        t.join(timeout=5)
 
 
 # -- the coding agent --------------------------------------------------------
