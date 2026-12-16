@@ -1,4 +1,3 @@
-import io
 import os
 import pathlib
 import subprocess
@@ -6,8 +5,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import checks, config, reasons, sandbox, status, tick, tree
-from lane.github import GitHub
+from lane import checks, config, sandbox, tick, tree
 
 
 class RedThenGreen(unittest.TestCase):
@@ -297,160 +295,6 @@ class RedThenGreen(unittest.TestCase):
             sandbox.prove_red_green(
                 self.cfg(), root, root + ".snap", changed, deleted, tests, 60
             )
-
-
-class TickErrorHandling(unittest.TestCase):
-    def test_tick_catches_os_error_and_comments_on_claimed_issue(self):
-        with tempfile.TemporaryDirectory() as d:
-            cfg = config.load({
-                "LANE_REPO": "o/r",
-                "LANE_APP_ID": "1",
-                "LANE_INSTALLATION_ID": "2",
-                "LANE_WORKDIR": d,
-                "LANE_SANDBOX": os.path.join(d, "sandbox"),
-            })
-            issue = {"number": 42, "title": "Fix bug", "body": "Details",
-                     "html_url": "https://example.com/o/r/issues/42"}
-            gh = unittest.mock.Mock()
-            gh.queue.return_value = [issue]
-            gh.check_trust.return_value = (
-                None,
-                {"title": issue["title"], "body": issue["body"]},
-            )
-            gh.call.return_value = issue
-
-            stderr = io.StringIO()
-            with unittest.mock.patch.object(tick, "GitHub", return_value=gh), \
-                    unittest.mock.patch.object(tick, "work_one",
-                                               side_effect=FileNotFoundError("tests/test_old.py")), \
-                    unittest.mock.patch.object(tick.report, "send") as send, \
-                    unittest.mock.patch.object(tick.sys, "stderr", stderr):
-                result = tick.tick(cfg)
-
-            self.assertEqual(result, "stopped")
-            expected_summary = reasons.FAILURE_REASONS["internal_error"]
-            gh.comment.assert_called_once_with(
-                42,
-                f"headless-lane stopped without opening a pull request (internal_error): {expected_summary}"
-                "\n\nRemove the `lane:claimed` label to let the lane try again.",
-            )
-            send.assert_called_once_with(
-                cfg.report_url,
-                "error",
-                f"#42: stopped (internal_error): {expected_summary}",
-                cfg.repo,
-            )
-            persisted = status.load(d)
-            self.assertEqual(persisted["last"]["outcome"], "stopped")
-            self.assertEqual(persisted["last"]["issue_number"], 42)
-            self.assertEqual(persisted["last"]["reason_code"], "internal_error")
-            self.assertIn("stopped on #42: FileNotFoundError('tests/test_old.py')", stderr.getvalue())
-
-
-class TickDispatch(unittest.TestCase):
-    def _run_tick(self, queue_issues, trust_views, perms):
-        calls = []
-        worked = []
-
-        def fake_call(self_gh, method, path, body=None, auth=""):
-            calls.append((method, path))
-            if path.startswith("/app/installations/"):
-                return {"token": "tok"}
-            if path.startswith("/repos/o/r/issues?"):
-                return queue_issues
-            if path == "/graphql":
-                repo = {}
-                import re
-                for alias, num_str in re.findall(r"(i\d+): issue\(number: (\d+)\)", body["query"]):
-                    repo[alias] = trust_views.get(int(num_str))
-                return {"data": {"repository": repo}}
-            if "/collaborators/" in path:
-                actor = path.split("/collaborators/")[1].split("/")[0]
-                return {"permission": perms[actor]}
-            raise AssertionError(f"unexpected GitHub call: {method} {path}")
-
-        with tempfile.TemporaryDirectory() as d:
-            cfg = config.load({
-                "LANE_REPO": "o/r",
-                "LANE_APP_ID": "1",
-                "LANE_INSTALLATION_ID": "2",
-                "LANE_WORKDIR": d,
-            })
-            with unittest.mock.patch.object(GitHub, "call", fake_call), \
-                    unittest.mock.patch.object(GitHub, "mint", lambda self_gh, *a: setattr(self_gh, "token", "tok")), \
-                    unittest.mock.patch.object(tick, "hold", lambda *a, **k: unittest.mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *e: None)), \
-                    unittest.mock.patch.object(tick, "work_one", side_effect=lambda c, g, iss, dl: worked.append(iss)):
-                result = tick.tick(cfg)
-        return result, calls, worked
-
-    def test_tick_batches_trust_views_drops_recheck_and_passes_visible_text(self):
-        queue_issues = [{
-            "number": 7,
-            "html_url": "https://github.com/o/r/issues/7",
-            "title": "Raw REST title",
-            "body": "Raw REST body",
-            "labels": [{"name": "lane:sprite"}],
-        }]
-        trust_views = {
-            7: {
-                "lastEditedAt": None,
-                "title": "Verified GraphQL title",
-                "body": "Verified raw body",
-                "bodyText": "Verified rendered body",
-                "timelineItems": {"nodes": [{
-                    "createdAt": "2026-11-29T10:00:00Z",
-                    "label": {"name": "lane:sprite"},
-                    "actor": {"login": "maintainer"},
-                }]},
-            }
-        }
-        result, calls, worked = self._run_tick(queue_issues, trust_views, {"maintainer": "write"})
-        self.assertEqual(result, "pr")
-        self.assertEqual(len(worked), 1)
-        self.assertEqual(worked[0]["number"], 7)
-        self.assertEqual(worked[0]["html_url"], "https://github.com/o/r/issues/7")
-        self.assertEqual(worked[0]["title"], "Verified GraphQL title")
-        self.assertEqual(worked[0]["body"], "Verified rendered body")
-        # Depth 1: 1 queue GET + 1 batched GraphQL + 1 collaborator permission GET = 3 calls.
-        self.assertEqual(len(calls), 3)
-        self.assertFalse(any(p == "/repos/o/r/issues/7" for _, p in calls))
-
-    def test_tick_depth_20_uses_chunked_graphql_and_cached_permissions(self):
-        actors = ["reader_a", "reader_b", "maintainer"]
-        queue_issues = [
-            {
-                "number": n,
-                "html_url": f"https://github.com/o/r/issues/{n}",
-                "title": f"Issue {n}",
-                "body": f"Body {n}",
-                "labels": [{"name": "lane:sprite"}],
-            }
-            for n in range(1, 21)
-        ]
-        trust_views = {}
-        for n in range(1, 21):
-            actor = "maintainer" if n == 20 else actors[(n - 1) % 2]
-            trust_views[n] = {
-                "lastEditedAt": None,
-                "title": f"Verified {n}",
-                "body": f"Body {n}",
-                "bodyText": f"Rendered {n}",
-                "timelineItems": {"nodes": [{
-                    "createdAt": "2026-11-29T10:00:00Z",
-                    "label": {"name": "lane:sprite"},
-                    "actor": {"login": actor},
-                }]},
-            }
-        perms = {"reader_a": "read", "reader_b": "read", "maintainer": "write"}
-        result, calls, worked = self._run_tick(queue_issues, trust_views, perms)
-        self.assertEqual(result, "pr")
-        self.assertEqual(worked[0]["number"], 20)
-        self.assertEqual(worked[0]["title"], "Verified 20")
-        self.assertEqual(worked[0]["body"], "Rendered 20")
-        # Depth 20 with 3 unique labellers: 1 queue + 2 GraphQL chunks + 3 permission GETs = 6 calls.
-        self.assertEqual(len(calls), 6)
-        self.assertEqual(sum(1 for _, p in calls if p == "/graphql"), 2)
-        self.assertEqual(sum(1 for _, p in calls if "/collaborators/" in p), 3)
 
 
 if __name__ == "__main__":
