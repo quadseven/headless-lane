@@ -5,27 +5,14 @@ one-hour installation token, scoped by GitHub to the installed repository.
 """
 
 import base64
-import http.client
 import json
 import subprocess
 import time
 import urllib.parse
 import urllib.request
 
-from . import http_pool as _http_pool
+from . import http_pool
 from .errors import GitHubAPIError, GitHubRequestError
-from .http_pool import (
-    _IDLE_TTL,
-    _POOL,
-    _SAFE_RETRY_METHODS,
-    _SSL_CONTEXT,
-    _TIMEOUT,
-    _close_conn,  # noqa: F401 - re-exported for backwards compatibility
-    _is_gzip_encoded,  # noqa: F401 - re-exported for backwards compatibility
-    _opener_request,
-    _response_closes,  # noqa: F401 - re-exported for backwards compatibility
-    _uses_https_proxy,
-)
 from .sanitize import HIDDEN  # noqa: F401 - re-exported for backwards compatibility
 from .sanitize import hidden_markup as _hidden_markup
 from .trust import (
@@ -36,56 +23,6 @@ from .trust import (
     evaluate_trust,
     graphql_repository as _graphql_repository,
 )
-
-
-def _pool_map() -> dict:
-    return _http_pool._pool_map(pool=_POOL)
-
-
-def _evict_conn(key: tuple[str, int], conn=None) -> None:
-    _http_pool._evict_conn(key, conn, pool=_POOL)
-
-
-def _close_thread_pool() -> None:
-    _http_pool._close_thread_pool(pool=_POOL)
-
-
-def _make_https_connection(
-    host: str, port: int, timeout: float
-) -> http.client.HTTPSConnection:
-    return _http_pool._make_https_connection(host, port, timeout, context=_SSL_CONTEXT)
-
-
-def _acquire_conn(host: str, port: int, timeout: float):
-    return _http_pool._acquire_conn(
-        host,
-        port,
-        timeout,
-        idle_ttl=_IDLE_TTL,
-        make_conn=_make_https_connection,
-        pool=_POOL,
-    )
-
-
-def _pooled_https_request(
-    method: str,
-    parsed,
-    headers: dict[str, str],
-    data: bytes | None,
-    timeout: float | None = None,
-) -> tuple[int, bytes]:
-    return _http_pool._pooled_https_request(
-        method,
-        parsed,
-        headers,
-        data,
-        timeout=_TIMEOUT if timeout is None else timeout,
-        pool=_POOL,
-        idle_ttl=_IDLE_TTL,
-        safe_retry_methods=_SAFE_RETRY_METHODS,
-        acquire_conn=_acquire_conn,
-        evict_conn=_evict_conn,
-    )
 
 
 def _b64url(data: bytes) -> str:
@@ -145,11 +82,17 @@ class GitHub:
         if data is not None:
             headers["Content-Type"] = "application/json"
 
-        if self._opener is not None or _uses_https_proxy(parsed):
-            open_fn = self._opener if self._opener is not None else urllib.request.urlopen
-            status_code, raw = _opener_request(open_fn, url, method, headers, data, timeout=_TIMEOUT)
+        if self._opener is not None or http_pool._uses_https_proxy(parsed):
+            open_fn = (
+                self._opener if self._opener is not None else urllib.request.urlopen
+            )
+            status_code, raw = http_pool._opener_request(
+                open_fn, url, method, headers, data, timeout=http_pool._TIMEOUT
+            )
         else:
-            status_code, raw = _pooled_https_request(method, parsed, headers, data, timeout=_TIMEOUT)
+            status_code, raw = http_pool._pooled_https_request(
+                method, parsed, headers, data, timeout=http_pool._TIMEOUT
+            )
 
         if status_code >= 400:
             detail = raw.decode(errors="replace")[:300]
