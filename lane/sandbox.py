@@ -32,50 +32,57 @@ _REAP_POLL_INTERVAL = 0.1
 _REAP_CMD_TIMEOUT = 10
 
 
+def _build_agent_user_cmd(
+    agent_user: str, inner: str, *, offline: bool = False
+) -> list[str]:
+    """Build the root-wrapped sudo/unshare argv for running as an agent user."""
+    home = os.path.expanduser("~" + agent_user)
+    cmd = [
+        "sudo",
+        "-n",
+        "-u",
+        agent_user,
+        "-H",
+        "env",
+        "-i",
+        f"HOME={home}",
+        f"USER={agent_user}",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "TERM=dumb",
+        "bash",
+        "-c",
+        inner,
+    ]
+    if os.geteuid() != 0:
+        raise Rejected(
+            "an agent user needs the lane to run as root (to hide the socket)",
+            code="agent_user_requires_root",
+        )
+    if offline:
+        # checks run agent-written code: no network
+        cmd = ["unshare", "--net", *cmd]
+    if os.path.exists(SOCK):
+        # The Sprite management socket is world-writable on a read-only
+        # mount; give the agent a private mount table where it is gone.
+        cmd = [
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "sh",
+            "-c",
+            'mount -t tmpfs -o size=1m,mode=755 tmpfs /.sprite && exec "$@"',
+            "agent",
+            *cmd,
+        ]
+    return cmd
+
+
 def _build_agent_cmd(cfg, shell_cmd, cwd, *, offline=False) -> list[str]:
     """Build the argv list for running a shell command in the agent sandbox."""
     inner = f"cd {shlex.quote(cwd)} && {shell_cmd}"
     if cfg.agent_user:
-        home = os.path.expanduser("~" + cfg.agent_user)
-        cmd = [
-            "sudo",
-            "-n",
-            "-u",
-            cfg.agent_user,
-            "-H",
-            "env",
-            "-i",
-            f"HOME={home}",
-            f"USER={cfg.agent_user}",
-            "PATH=/usr/local/bin:/usr/bin:/bin",
-            "TERM=dumb",
-            "bash",
-            "-c",
-            inner,
-        ]
-        if os.geteuid() != 0:
-            raise Rejected(
-                "an agent user needs the lane to run as root (to hide the socket)",
-                code="agent_user_requires_root",
-            )
-        if offline:
-            # checks run agent-written code: no network
-            cmd = ["unshare", "--net", *cmd]
-        if os.path.exists(SOCK):
-            # The Sprite management socket is world-writable on a read-only
-            # mount; give the agent a private mount table where it is gone.
-            cmd = [
-                "unshare",
-                "--mount",
-                "--propagation",
-                "private",
-                "sh",
-                "-c",
-                'mount -t tmpfs -o size=1m,mode=755 tmpfs /.sprite && exec "$@"',
-                "agent",
-                *cmd,
-            ]
-        return cmd
+        return _build_agent_user_cmd(cfg.agent_user, inner, offline=offline)
     # tests and single-user installs
     fallback_home = os.environ.get("HOME") or tempfile.gettempdir()
     fallback_path = os.environ.get("PATH", "/usr/bin:/bin")

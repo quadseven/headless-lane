@@ -55,6 +55,171 @@ def _init_repo(root: str, files: dict[str, str]) -> None:
     )
 
 
+class BuildAgentUserCmdTests(unittest.TestCase):
+    """Verify _build_agent_user_cmd root checks, sudo argv, and unshare layers."""
+
+    _MOUNT_PREFIX = (
+        "unshare",
+        "--mount",
+        "--propagation",
+        "private",
+        "sh",
+        "-c",
+        'mount -t tmpfs -o size=1m,mode=755 tmpfs /.sprite && exec "$@"',
+        "agent",
+    )
+
+    def test_non_root_raises_rejected(self):
+        """Reject invoking _build_agent_user_cmd when effective UID is non-zero."""
+        with (
+            mock.patch.object(sandbox.os, "geteuid", return_value=1000),
+            self.assertRaises(Rejected) as ctx,
+        ):
+            sandbox._build_agent_user_cmd("lane-agent", "cd /srv/work && true")
+        self.assertEqual(ctx.exception.code, "agent_user_requires_root")
+
+    def test_root_without_offline_or_socket_returns_scrubbed_sudo_argv(self):
+        """Build the scrubbed sudo argv when root runs online with no socket."""
+        inner = "cd /srv/work && echo ok"
+        with (
+            mock.patch.object(sandbox.os, "geteuid", return_value=0),
+            mock.patch.object(
+                sandbox.os.path, "expanduser", return_value="/home/lane-agent"
+            ) as expand_mock,
+            mock.patch.object(
+                sandbox.os.path, "exists", return_value=False
+            ) as exists_mock,
+        ):
+            cmd = sandbox._build_agent_user_cmd("lane-agent", inner)
+
+        expand_mock.assert_called_once_with("~lane-agent")
+        exists_mock.assert_called_once_with(sandbox.SOCK)
+        self.assertEqual(
+            cmd,
+            [
+                "sudo",
+                "-n",
+                "-u",
+                "lane-agent",
+                "-H",
+                "env",
+                "-i",
+                "HOME=/home/lane-agent",
+                "USER=lane-agent",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "TERM=dumb",
+                "bash",
+                "-c",
+                inner,
+            ],
+        )
+
+    def test_root_with_offline_wraps_unshare_net(self):
+        """Wrap the sudo argv in unshare --net when offline=True."""
+        inner = "cd /srv/work && python3 -V"
+        with (
+            mock.patch.object(sandbox.os, "geteuid", return_value=0),
+            mock.patch.object(
+                sandbox.os.path, "expanduser", return_value="/home/lane-agent"
+            ),
+            mock.patch.object(sandbox.os.path, "exists", return_value=False),
+        ):
+            cmd = sandbox._build_agent_user_cmd("lane-agent", inner, offline=True)
+
+        self.assertEqual(
+            cmd,
+            [
+                "unshare",
+                "--net",
+                "sudo",
+                "-n",
+                "-u",
+                "lane-agent",
+                "-H",
+                "env",
+                "-i",
+                "HOME=/home/lane-agent",
+                "USER=lane-agent",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "TERM=dumb",
+                "bash",
+                "-c",
+                inner,
+            ],
+        )
+
+    def test_root_with_socket_wraps_unshare_mount(self):
+        """Wrap the sudo argv in private mount unshare when SOCK exists."""
+        inner = "cd /srv/work && echo ok"
+        with (
+            mock.patch.object(sandbox.os, "geteuid", return_value=0),
+            mock.patch.object(
+                sandbox.os.path, "expanduser", return_value="/home/lane-agent"
+            ),
+            mock.patch.object(
+                sandbox.os.path, "exists", return_value=True
+            ) as exists_mock,
+        ):
+            cmd = sandbox._build_agent_user_cmd("lane-agent", inner, offline=False)
+
+        exists_mock.assert_called_once_with(sandbox.SOCK)
+        self.assertEqual(
+            cmd,
+            [
+                *self._MOUNT_PREFIX,
+                "sudo",
+                "-n",
+                "-u",
+                "lane-agent",
+                "-H",
+                "env",
+                "-i",
+                "HOME=/home/lane-agent",
+                "USER=lane-agent",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "TERM=dumb",
+                "bash",
+                "-c",
+                inner,
+            ],
+        )
+
+    def test_root_with_offline_and_socket_nests_mount_around_net_around_sudo(self):
+        """Nest mount unshare around net unshare around sudo when both apply."""
+        inner = "cd /srv/work && python3 -V"
+        with (
+            mock.patch.object(sandbox.os, "geteuid", return_value=0),
+            mock.patch.object(
+                sandbox.os.path, "expanduser", return_value="/home/lane-agent"
+            ),
+            mock.patch.object(sandbox.os.path, "exists", return_value=True),
+        ):
+            cmd = sandbox._build_agent_user_cmd("lane-agent", inner, offline=True)
+
+        self.assertEqual(
+            cmd,
+            [
+                *self._MOUNT_PREFIX,
+                "unshare",
+                "--net",
+                "sudo",
+                "-n",
+                "-u",
+                "lane-agent",
+                "-H",
+                "env",
+                "-i",
+                "HOME=/home/lane-agent",
+                "USER=lane-agent",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "TERM=dumb",
+                "bash",
+                "-c",
+                inner,
+            ],
+        )
+
+
 class BuildAgentCmdTests(unittest.TestCase):
     """Verify _build_agent_cmd argv construction and privilege/namespace wrapping."""
 
