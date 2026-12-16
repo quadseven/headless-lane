@@ -5,7 +5,7 @@ scrubbed environment (and under ``cfg.agent_user`` with private mount/net
 namespaces when configured), with processes reaped via ``reap_agent`` and
 edits verified red-then-green in randomized throwaway directories via
 ``prove_red_green``. Filesystem tree copy, diff, snapshot, and sync helpers
-live in ``lane.tree`` and are re-exported here for backwards compatibility.
+live in ``lane.tree``.
 """
 
 import os
@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 
+from . import tree
 from .checks import (
     _validate_green_result,
     _validate_red_result,
@@ -23,20 +24,6 @@ from .checks import (
 )
 from .errors import Rejected
 from .sprite import SOCK
-from .tree import (
-    _DIFF_CHUNK_SIZE as _DIFF_CHUNK_SIZE,
-    _SNAP_DIR_MODE as _SNAP_DIR_MODE,
-    _check_agent_dirs as _check_agent_dirs,
-    _check_agent_file as _check_agent_file,
-    _files_equal as _files_equal,
-    _inside as _inside,
-    _read_nofollow as _read_nofollow,
-    apply_changes as apply_changes,
-    diff_trees as diff_trees,
-    snapshot as snapshot,
-    sync_back as sync_back,
-    tree_copy as tree_copy,
-)
 
 # -- running things as the agent user -----------------------------------------
 
@@ -194,21 +181,21 @@ def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout, *, runner
     run_as = as_agent if runner is None else runner
 
     def run_in(files, gone):
-        tree = os.path.join(cfg.sandbox, f"check-{secrets.token_hex(12)}")
-        tree_copy(work, tree)
+        check_dir = os.path.join(cfg.sandbox, f"check-{secrets.token_hex(12)}")
+        tree.tree_copy(work, check_dir)
         try:
-            apply_changes(snap, tree, files, gone)
+            tree.apply_changes(snap, check_dir, files, gone)
             if cfg.agent_user:
-                chown_cmd = ["chown", "-R", cfg.agent_user, tree]
+                chown_cmd = ["chown", "-R", cfg.agent_user, check_dir]
                 subprocess.run(chown_cmd, check=True)  # noqa: S603, RUF100
             check = (
                 "export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 "
                 "PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1; "
                 + cfg.check_cmd
             )
-            return run_as(cfg, check, tree, timeout, offline=True)
+            return run_as(cfg, check, check_dir, timeout, offline=True)
         finally:
-            shutil.rmtree(tree, ignore_errors=True)
+            shutil.rmtree(check_dir, ignore_errors=True)
 
     red = run_in(red_changed, red_deleted)
     red_res = parse_unittest_result(red.stderr)

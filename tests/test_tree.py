@@ -1,4 +1,4 @@
-"""Unit tests for lane.tree filesystem helpers and lane.sandbox re-exports."""
+"""Unit tests for lane.tree filesystem helpers and module boundaries."""
 
 import os
 import pathlib
@@ -439,11 +439,12 @@ class InsideAndSyncTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "path_is_symlink")
 
 
-class SandboxReexportTests(unittest.TestCase):
-    """Verify lane.sandbox explicitly re-exports all moved lane.tree symbols."""
+class SandboxBoundaryTests(unittest.TestCase):
+    """Verify legacy lane.tree re-exports are retired from lane.sandbox."""
 
-    def test_sandbox_reexports_all_moved_tree_symbols(self):
-        moved = (
+    def test_sandbox_does_not_expose_retired_tree_symbols(self):
+        """Retired lane.tree symbols are absent on lane.sandbox."""
+        retired = (
             "_SNAP_DIR_MODE",
             "_DIFF_CHUNK_SIZE",
             "tree_copy",
@@ -457,9 +458,80 @@ class SandboxReexportTests(unittest.TestCase):
             "apply_changes",
             "sync_back",
         )
-        for name in moved:
+        for name in retired:
             with self.subTest(symbol=name):
-                self.assertIs(getattr(sandbox, name), getattr(tree, name))
+                self.assertFalse(hasattr(sandbox, name))
+
+    def test_patching_tree_helpers_intercepts_sandbox_prove_red_green(self):
+        """Direct patching on lane.tree intercepts lane.sandbox.prove_red_green."""
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            snap = os.path.join(d, "snap")
+            sbx = os.path.join(d, "sandbox")
+            os.makedirs(sbx)
+            _init_repo(work, {"pkg/a.py": "a = 1\n"})
+            os.makedirs(os.path.join(snap, "pkg"))
+            os.makedirs(os.path.join(snap, "tests"))
+            pathlib.Path(snap, "pkg/a.py").write_text("a = 2\n", encoding="utf-8")
+            pathlib.Path(snap, "tests/test_a.py").write_text(
+                "x = 1\n", encoding="utf-8"
+            )
+            cfg = types.SimpleNamespace(
+                sandbox=sbx,
+                agent_user="",
+                check_cmd="python3 -m unittest",
+            )
+            sep = "-" * 70
+            responses = iter(
+                [
+                    types.SimpleNamespace(
+                        returncode=1,
+                        stdout="",
+                        stderr=f"{sep}\nRan 1 test in 0.001s\n\nFAILED (failures=1)\n",
+                    ),
+                    types.SimpleNamespace(
+                        returncode=0,
+                        stdout="",
+                        stderr=f"{sep}\nRan 1 test in 0.001s\n\nOK\n",
+                    ),
+                ]
+            )
+
+            def fake_runner(_cfg, _cmd, _cwd, _timeout, *, offline=False):
+                """Return scripted red then green unittest check results."""
+                self.assertTrue(offline)
+                return next(responses)
+
+            with (
+                mock.patch.object(
+                    tree, "tree_copy", wraps=tree.tree_copy
+                ) as copy_mock,
+                mock.patch.object(
+                    tree, "apply_changes", wraps=tree.apply_changes
+                ) as apply_mock,
+            ):
+                sandbox.prove_red_green(
+                    cfg,
+                    work,
+                    snap,
+                    ["pkg/a.py", "tests/test_a.py"],
+                    [],
+                    ["tests/test_a.py"],
+                    30,
+                    runner=fake_runner,
+                )
+
+            self.assertEqual(copy_mock.call_count, 2)
+            self.assertEqual(apply_mock.call_count, 2)
+            self.assertEqual(copy_mock.call_args_list[0].args[0], work)
+            self.assertEqual(copy_mock.call_args_list[1].args[0], work)
+            self.assertEqual(
+                apply_mock.call_args_list[0].args[2:], (["tests/test_a.py"], [])
+            )
+            self.assertEqual(
+                apply_mock.call_args_list[1].args[2:],
+                (["pkg/a.py", "tests/test_a.py"], []),
+            )
 
 
 if __name__ == "__main__":
