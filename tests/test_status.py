@@ -26,6 +26,41 @@ class StatusHelpers(unittest.TestCase):
             expected = os.path.join(d, status.STATUS_FILENAME)
             self.assertEqual(status.status_path(d), expected)
 
+    def test_empty_active_returns_fresh_independent_dicts(self):
+        """Return a fresh empty active-state dict with None fields on each call."""
+        expected = {
+            "issue_number": None,
+            "stage": None,
+            "started_at": None,
+            "last_heartbeat_at": None,
+        }
+        first = status._empty_active()
+        second = status._empty_active()
+        self.assertEqual(first, expected)
+        self.assertEqual(second, expected)
+        self.assertIsNot(first, second)
+        first["issue_number"] = 42
+        first["stage"] = "agent"
+        self.assertEqual(second, expected)
+
+    def test_resolve_reason_maps_known_unknown_and_none_codes(self):
+        """Resolve failure, skip, unknown non-None, and None reason codes."""
+        self.assertEqual(
+            status._resolve_reason("missing_tests"),
+            ("missing_tests", reasons.FAILURE_REASONS["missing_tests"]),
+        )
+        self.assertEqual(
+            status._resolve_reason("edited_after_label"),
+            ("edited_after_label", reasons.SKIP_REASONS["edited_after_label"]),
+        )
+        for unknown in ("not_allowlisted", "", 123):
+            with self.subTest(unknown=unknown):
+                self.assertEqual(
+                    status._resolve_reason(unknown),
+                    ("internal_error", reasons.FAILURE_REASONS["internal_error"]),
+                )
+        self.assertEqual(status._resolve_reason(None), (None, None))
+
     def test_default_state_returns_fresh_empty_snapshot(self):
         """Return a fresh default state dict without shared mutable state."""
         first = status._default_state()
