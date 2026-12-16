@@ -114,6 +114,23 @@ def _is_gzip_encoded(content_encoding) -> bool:
     return "gzip" in {tok.strip().lower() for tok in content_encoding.split(",")}
 
 
+def _request_target(parsed) -> str:
+    return (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+
+
+def _keepalive_headers(headers: dict[str, str]) -> dict[str, str]:
+    req_headers = dict(headers)
+    req_headers["Connection"] = "keep-alive"
+    req_headers["Accept-Encoding"] = "gzip"
+    return req_headers
+
+
+def _decode_response_body(resp, raw: bytes) -> bytes:
+    if raw and _is_gzip_encoded(resp.getheader("Content-Encoding")):
+        return gzip.decompress(raw)
+    return raw
+
+
 def _pooled_https_request(
     method: str,
     parsed,
@@ -130,10 +147,8 @@ def _pooled_https_request(
     host = parsed.hostname
     port = parsed.port or 443
     key = (host.lower(), port)
-    target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    req_headers = dict(headers)
-    req_headers["Connection"] = "keep-alive"
-    req_headers["Accept-Encoding"] = "gzip"
+    target = _request_target(parsed)
+    req_headers = _keepalive_headers(headers)
     retry_methods = (
         _SAFE_RETRY_METHODS if safe_retry_methods is None else safe_retry_methods
     )
@@ -154,12 +169,11 @@ def _pooled_https_request(
             if reused and can_retry_stale:
                 continue
             raise
-        if raw and _is_gzip_encoded(resp.getheader("Content-Encoding")):
-            try:
-                raw = gzip.decompress(raw)
-            except (OSError, EOFError, zlib.error):
-                evict(key, conn)
-                raise
+        try:
+            raw = _decode_response_body(resp, raw)
+        except (OSError, EOFError, zlib.error):
+            evict(key, conn)
+            raise
         if _response_closes(resp):
             evict(key, conn)
         else:
