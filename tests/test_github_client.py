@@ -17,7 +17,7 @@ import unittest.mock
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from lane import github, status
+from lane import http_pool, status
 from lane.github import (
     GitHub,
     GitHubAPIError,
@@ -176,11 +176,11 @@ class GitHubPooling(unittest.TestCase):
 
     def setUp(self):
         """Clear the current thread's HTTPS connection pool before each test."""
-        github._close_thread_pool()
+        http_pool._close_thread_pool()
 
     def tearDown(self):
         """Clear the current thread's HTTPS connection pool after each test."""
-        github._close_thread_pool()
+        http_pool._close_thread_pool()
 
     def test_reuses_connection_across_sequential_calls_and_isolates_threads(self):
         """Reuse one pooled HTTPS connection per thread and isolate worker threads."""
@@ -204,10 +204,10 @@ class GitHubPooling(unittest.TestCase):
         gh = GitHub("https://api.example", "o/r", "test-token")
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value={}
+                "lane.http_pool.urllib.request.getproxies", return_value={}
             ),
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=factory
+                "lane.http_pool.http.client.HTTPSConnection", side_effect=factory
             ),
         ):
             self.assertEqual(gh.call("GET", "/one"), {"path": "/one"})
@@ -216,7 +216,7 @@ class GitHubPooling(unittest.TestCase):
             self.assertEqual(len(created), 1)
             main_conn = created[0][1]
             self.assertEqual(main_conn.timeout, 30)
-            self.assertIs(main_conn.context, github._SSL_CONTEXT)
+            self.assertIs(main_conn.context, http_pool._SSL_CONTEXT)
             self.assertEqual(len(main_conn.requests), 2)
             req_headers = main_conn.requests[0][3]
             self.assertEqual(req_headers["Connection"], "keep-alive")
@@ -231,7 +231,7 @@ class GitHubPooling(unittest.TestCase):
                     worker_results.append(gh.call("GET", "/worker-1"))
                     worker_results.append(gh.call("GET", "/worker-2"))
                 finally:
-                    github._close_thread_pool()
+                    http_pool._close_thread_pool()
 
             t = threading.Thread(target=worker)
             t.start()
@@ -248,7 +248,9 @@ class GitHubPooling(unittest.TestCase):
         """Bypass the pooled HTTPS transport when a custom opener is injected."""
         opener = unittest.mock.Mock(return_value=io.BytesIO(b'{"custom": true}'))
         gh = GitHub("https://api.example", "o/r", "test-token", opener=opener)
-        with unittest.mock.patch("lane.github.http.client.HTTPSConnection") as conn_cls:
+        with unittest.mock.patch(
+            "lane.http_pool.http.client.HTTPSConnection"
+        ) as conn_cls:
             self.assertEqual(gh.call("GET", "/repos/o/r"), {"custom": True})
         opener.assert_called_once()
         conn_cls.assert_not_called()
@@ -277,10 +279,10 @@ class GitHubPooling(unittest.TestCase):
         gh = GitHub("https://api.example", "o/r", "test-token")
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value={}
+                "lane.http_pool.urllib.request.getproxies", return_value={}
             ),
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=factory
+                "lane.http_pool.http.client.HTTPSConnection", side_effect=factory
             ),
         ):
             # 1st call populates pool with conn 0.
@@ -319,13 +321,13 @@ class GitHubPooling(unittest.TestCase):
         gh = GitHub("https://api.example", "o/r", "test-token")
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value={}
+                "lane.http_pool.urllib.request.getproxies", return_value={}
             ),
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=factory
+                "lane.http_pool.http.client.HTTPSConnection", side_effect=factory
             ),
             unittest.mock.patch(
-                "lane.github.time.monotonic", side_effect=lambda: now[0]
+                "lane.http_pool.time.monotonic", side_effect=lambda: now[0]
             ),
         ):
             self.assertEqual(gh.call("GET", "/a"), {"conn": 0})
@@ -369,10 +371,10 @@ class GitHubPooling(unittest.TestCase):
         gh = GitHub("https://api.example", "o/r", "test-token")
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value={}
+                "lane.http_pool.urllib.request.getproxies", return_value={}
             ),
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=factory
+                "lane.http_pool.http.client.HTTPSConnection", side_effect=factory
             ),
         ):
             self.assertIsNone(gh.call("GET", "/redirect"))
@@ -407,10 +409,10 @@ class GitHubPooling(unittest.TestCase):
         gh = GitHub("https://api.example", "o/r", "test-token")
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value={}
+                "lane.http_pool.urllib.request.getproxies", return_value={}
             ),
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=factory
+                "lane.http_pool.http.client.HTTPSConnection", side_effect=factory
             ),
         ):
             self.assertEqual(gh.call("GET", "/ok"), {"conn": 0})
@@ -426,16 +428,18 @@ class GitHubPooling(unittest.TestCase):
         proxy_map = {"https": "http://proxy.example:8080"}
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value=proxy_map
+                "lane.http_pool.urllib.request.getproxies", return_value=proxy_map
             ),
             unittest.mock.patch(
-                "lane.github.urllib.request.proxy_bypass", return_value=False
+                "lane.http_pool.urllib.request.proxy_bypass", return_value=False
             ),
             unittest.mock.patch(
                 "lane.github.urllib.request.urlopen",
                 return_value=io.BytesIO(b'{"via": "proxy"}'),
             ) as mock_urlopen,
-            unittest.mock.patch("lane.github.http.client.HTTPSConnection") as conn_cls,
+            unittest.mock.patch(
+                "lane.http_pool.http.client.HTTPSConnection"
+            ) as conn_cls,
         ):
             self.assertEqual(gh.call("GET", "/repos/o/r"), {"via": "proxy"})
             mock_urlopen.assert_called_once()
@@ -458,14 +462,14 @@ class GitHubPooling(unittest.TestCase):
 
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value=proxy_map
+                "lane.http_pool.urllib.request.getproxies", return_value=proxy_map
             ),
             unittest.mock.patch(
-                "lane.github.urllib.request.proxy_bypass", return_value=True
+                "lane.http_pool.urllib.request.proxy_bypass", return_value=True
             ),
             unittest.mock.patch("lane.github.urllib.request.urlopen") as mock_urlopen,
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=factory
+                "lane.http_pool.http.client.HTTPSConnection", side_effect=factory
             ),
         ):
             self.assertEqual(gh.call("GET", "/repos/o/r"), {"via": "pool"})
@@ -488,10 +492,10 @@ class GitHubPooling(unittest.TestCase):
         gh_pooled = GitHub("https://api.example", "o/r", "t")
         with (
             unittest.mock.patch(
-                "lane.github.urllib.request.getproxies", return_value={}
+                "lane.http_pool.urllib.request.getproxies", return_value={}
             ),
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=factory
+                "lane.http_pool.http.client.HTTPSConnection", side_effect=factory
             ),
             self.assertRaises(GitHubAPIError) as pooled_ctx,
         ):
@@ -586,9 +590,9 @@ class GitHubPooling(unittest.TestCase):
                 gh = GitHub(f"https://127.0.0.1:{port}", "o/r", "t")
                 with (
                     unittest.mock.patch(
-                        "lane.github.urllib.request.getproxies", return_value={}
+                        "lane.http_pool.urllib.request.getproxies", return_value={}
                     ),
-                    unittest.mock.patch.object(github, "_SSL_CONTEXT", client_ctx),
+                    unittest.mock.patch.object(http_pool, "_SSL_CONTEXT", client_ctx),
                 ):
                     for idx in range(20):
                         self.assertEqual(
@@ -601,7 +605,7 @@ class GitHubPooling(unittest.TestCase):
                     )
                 self.assertEqual(accepted_sockets, 1)
             finally:
-                github._close_thread_pool()
+                http_pool._close_thread_pool()
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=5)

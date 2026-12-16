@@ -1,4 +1,4 @@
-"""Focused stdlib unit tests for lane/http_pool.py and lane.github seams."""
+"""Focused stdlib unit tests for lane/http_pool.py and module boundaries."""
 
 import gzip
 import http.client
@@ -464,30 +464,42 @@ class ProxyAndOpenerTests(unittest.TestCase):
         )
 
 
-class GitHubBackwardsCompatSeamsTests(unittest.TestCase):
-    """Verify lane.github re-exports and monkeypatch seams remain intact."""
+class GitHubBoundaryTests(unittest.TestCase):
+    """Verify legacy http_pool wrappers are retired from lane.github."""
 
     def setUp(self):
-        github._close_thread_pool()
+        http_pool._close_thread_pool()
 
     def tearDown(self):
-        github._close_thread_pool()
+        http_pool._close_thread_pool()
 
-    def test_reexports_match_http_pool_objects(self):
-        """Shared state and stateless helpers on lane.github alias lane.http_pool."""
-        self.assertIs(github._POOL, http_pool._POOL)
-        self.assertIs(github._SSL_CONTEXT, http_pool._SSL_CONTEXT)
-        self.assertIs(github._SAFE_RETRY_METHODS, http_pool._SAFE_RETRY_METHODS)
-        self.assertEqual(github._TIMEOUT, http_pool._TIMEOUT)
-        self.assertEqual(github._IDLE_TTL, http_pool._IDLE_TTL)
-        self.assertIs(github._close_conn, http_pool._close_conn)
-        self.assertIs(github._uses_https_proxy, http_pool._uses_https_proxy)
-        self.assertIs(github._response_closes, http_pool._response_closes)
-        self.assertIs(github._is_gzip_encoded, http_pool._is_gzip_encoded)
-        self.assertIs(github._opener_request, http_pool._opener_request)
+    def test_github_does_not_expose_retired_http_pool_symbols(self):
+        """Retired lane.http_pool re-exports and wrappers are absent on lane.github."""
+        for name in (
+            "_IDLE_TTL",
+            "_POOL",
+            "_SAFE_RETRY_METHODS",
+            "_SSL_CONTEXT",
+            "_TIMEOUT",
+            "_close_conn",
+            "_is_gzip_encoded",
+            "_opener_request",
+            "_response_closes",
+            "_uses_https_proxy",
+            "_pool_map",
+            "_evict_conn",
+            "_close_thread_pool",
+            "_make_https_connection",
+            "_acquire_conn",
+            "_pooled_https_request",
+        ):
+            with self.subTest(symbol=name):
+                self.assertFalse(hasattr(github, name))
 
-    def test_patching_github_ssl_context_idle_ttl_and_make_conn_takes_effect(self):
-        """Patching _SSL_CONTEXT, _IDLE_TTL, and _make_https_connection works."""
+    def test_patching_http_pool_ssl_context_idle_ttl_and_make_conn_intercepts_call(
+        self,
+    ):
+        """Patching _SSL_CONTEXT, _IDLE_TTL, and _make_https_connection on http_pool."""
         custom_ctx = ssl.create_default_context()
         seen_contexts = []
         created: list[_FakeConnection] = []
@@ -506,11 +518,14 @@ class GitHubBackwardsCompatSeamsTests(unittest.TestCase):
 
         gh = github.GitHub("https://api.example", "owner/repo", "inst-val")
         with (
-            unittest.mock.patch.object(github, "_uses_https_proxy", return_value=False),
-            unittest.mock.patch.object(github, "_SSL_CONTEXT", custom_ctx),
-            unittest.mock.patch.object(github, "_IDLE_TTL", -1.0),
+            unittest.mock.patch.object(
+                http_pool, "_uses_https_proxy", return_value=False
+            ),
+            unittest.mock.patch.object(http_pool, "_SSL_CONTEXT", custom_ctx),
+            unittest.mock.patch.object(http_pool, "_IDLE_TTL", -1.0),
             unittest.mock.patch(
-                "lane.github.http.client.HTTPSConnection", side_effect=fake_https_conn
+                "lane.http_pool.http.client.HTTPSConnection",
+                side_effect=fake_https_conn,
             ),
         ):
             self.assertEqual(gh.call("GET", "/one"), {"ok": True})
@@ -520,32 +535,34 @@ class GitHubBackwardsCompatSeamsTests(unittest.TestCase):
         self.assertEqual(len(created), 2)
         self.assertTrue(created[0].closed)
 
-        # Patching github._make_https_connection directly also intercepts GitHub.call.
+        # Patching http_pool._make_https_connection directly intercepts GitHub.call.
         custom_conn = _FakeConnection(
             "api.example",
             443,
             handler=lambda c, m, t, b, h: _FakeResponse(200, b'{"via": "seam"}'),
         )
         with (
-            unittest.mock.patch.object(github, "_uses_https_proxy", return_value=False),
             unittest.mock.patch.object(
-                github, "_make_https_connection", return_value=custom_conn
+                http_pool, "_uses_https_proxy", return_value=False
+            ),
+            unittest.mock.patch.object(
+                http_pool, "_make_https_connection", return_value=custom_conn
             ) as mock_make,
         ):
-            github._close_thread_pool()
+            http_pool._close_thread_pool()
             self.assertEqual(gh.call("GET", "/seam"), {"via": "seam"})
-            mock_make.assert_called_once_with("api.example", 443, github._TIMEOUT)
+            mock_make.assert_called_once_with("api.example", 443, http_pool._TIMEOUT)
 
-    def test_patching_github_pool_and_evict_conn_and_request_seams(self):
-        """Patching _POOL, _evict_conn, and request helpers on lane.github works."""
+    def test_patching_http_pool_pool_evict_and_request_helpers_intercepts_call(self):
+        """Patching _POOL, _evict_conn, and request helpers on lane.http_pool works."""
         isolated_pool = threading.local()
         gh = github.GitHub("https://api.example", "owner/repo", "inst-val")
-
+        real_evict = http_pool._evict_conn
         evicted_keys = []
 
-        def spy_evict(key, conn=None):
+        def spy_evict(key, conn=None, *, pool=None):
             evicted_keys.append(key)
-            http_pool._evict_conn(key, conn, pool=isolated_pool)
+            real_evict(key, conn, pool=isolated_pool if pool is None else pool)
 
         conn = _FakeConnection(
             "api.example",
@@ -555,29 +572,39 @@ class GitHubBackwardsCompatSeamsTests(unittest.TestCase):
             ),
         )
         with (
-            unittest.mock.patch.object(github, "_POOL", isolated_pool),
-            unittest.mock.patch.object(github, "_uses_https_proxy", return_value=False),
+            unittest.mock.patch.object(http_pool, "_POOL", isolated_pool),
             unittest.mock.patch.object(
-                github, "_make_https_connection", return_value=conn
+                http_pool, "_uses_https_proxy", return_value=False
             ),
-            unittest.mock.patch.object(github, "_evict_conn", side_effect=spy_evict),
+            unittest.mock.patch.object(
+                http_pool, "_make_https_connection", return_value=conn
+            ),
+            unittest.mock.patch.object(
+                http_pool, "_evict_conn", side_effect=spy_evict
+            ),
         ):
             self.assertEqual(gh.call("GET", "/close"), {"closed": True})
         self.assertEqual(evicted_keys, [("api.example", 443)])
 
         with (
-            unittest.mock.patch.object(github, "_uses_https_proxy", return_value=False),
             unittest.mock.patch.object(
-                github, "_pooled_https_request", return_value=(200, b'{"pooled": 1}')
+                http_pool, "_uses_https_proxy", return_value=False
+            ),
+            unittest.mock.patch.object(
+                http_pool,
+                "_pooled_https_request",
+                return_value=(200, b'{"pooled": 1}'),
             ) as mock_pooled,
         ):
             self.assertEqual(gh.call("GET", "/p"), {"pooled": 1})
             mock_pooled.assert_called_once()
 
         with (
-            unittest.mock.patch.object(github, "_uses_https_proxy", return_value=True),
             unittest.mock.patch.object(
-                github, "_opener_request", return_value=(200, b'{"opened": 1}')
+                http_pool, "_uses_https_proxy", return_value=True
+            ),
+            unittest.mock.patch.object(
+                http_pool, "_opener_request", return_value=(200, b'{"opened": 1}')
             ) as mock_opener,
         ):
             self.assertEqual(gh.call("GET", "/o"), {"opened": 1})
