@@ -65,9 +65,75 @@ def _resolve_raise_code(
     return code, None
 
 
+def _func_param_names(func: ast.FunctionDef) -> set[str]:
+    """Return all parameter names declared on a function definition."""
+    args = func.args
+    params = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+    return {param.arg for param in params}
+
+
+def _forwarded_code_param(
+    node: ast.Raise, enclosing_func: dict[ast.AST, ast.FunctionDef]
+) -> tuple[str, str] | None:
+    """Return (helper_name, param_name) when raise forwards an enclosing code param."""
+    func = enclosing_func.get(node)
+    if func is None or not isinstance(node.exc, ast.Call):
+        return None
+    kw = {k.arg: k.value for k in node.exc.keywords if k.arg is not None}
+    code_node = kw.get("code")
+    if isinstance(code_node, ast.Name) and code_node.id in _func_param_names(func):
+        return func.name, code_node.id
+    return None
+
+
+def _validate_forwarded_helper_calls(
+    tree: ast.Module, helper_name: str, param_name: str, module_name: str
+) -> tuple[set[str], int, list[str]]:
+    """Validate every call site of a module-level code-forwarding raise helper."""
+    codes: set[str] = set()
+    count = 0
+    violations: list[str] = []
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        if not (isinstance(call.func, ast.Name) and call.func.id == helper_name):
+            continue
+        kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+        if param_name not in kw:
+            violations.append(
+                f"missing explicit {param_name} at {module_name}:{call.lineno}"
+            )
+            continue
+        code_node = kw[param_name]
+        is_str_const = isinstance(code_node, ast.Constant) and isinstance(
+            code_node.value, str
+        )
+        if not is_str_const:
+            violations.append(
+                f"non-constant {param_name} at {module_name}:{call.lineno}"
+            )
+            continue
+        code = code_node.value
+        if code not in reasons.FAILURE_REASONS:
+            violations.append(f"unlisted code {code} at {module_name}:{call.lineno}")
+            continue
+        codes.add(code)
+        count += 1
+    if count == 0 and not violations:
+        violations.append(
+            f"uncalled code-forwarding helper {helper_name} at {module_name}"
+        )
+    return codes, count, violations
+
+
 def _check_lane_raise_sites(module_name: str, source: str):
     """Audit every raise statement in a lane module against reasons.FAILURE_REASONS."""
     tree = ast.parse(source, filename=module_name)
+    enclosing_func: dict[ast.AST, ast.FunctionDef] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef):
+            for child in ast.walk(stmt):
+                enclosing_func[child] = stmt
     found_codes = set()
     raise_count = 0
     violations = []
@@ -83,6 +149,16 @@ def _check_lane_raise_sites(module_name: str, source: str):
         if name not in _ALLOWED_RAISE_DEFAULTS:
             label = name or "<unknown>"
             violations.append(f"unmapped raise {label} at {module_name}:{node.lineno}")
+            continue
+        forwarded = _forwarded_code_param(node, enclosing_func)
+        if forwarded is not None:
+            helper_name, param_name = forwarded
+            h_codes, h_count, h_violations = _validate_forwarded_helper_calls(
+                tree, helper_name, param_name, module_name
+            )
+            found_codes.update(h_codes)
+            raise_count += h_count
+            violations.extend(h_violations)
             continue
         raise_count += 1
         code, violation = _resolve_raise_code(node, name, module_name)
@@ -339,6 +415,59 @@ class ReasonCodes(unittest.TestCase):
         for case_name, mod_name, snippet in bad_cases:
             with self.subTest(case=case_name):
                 _, _, case_violations = _check_lane_raise_sites(mod_name, snippet)
+                self.assertTrue(case_violations, f"expected violation for {case_name}")
+
+    def test_raise_site_checker_validates_code_forwarding_helpers(self):
+        """Forwarding raise helpers pass only when all calls use valid codes."""
+        valid_snippet = (
+            "def _fail(msg, *, code):\n"
+            "    raise Rejected(msg, code=code)\n"
+            "def caller():\n"
+            '    _fail("a", code="checks_failed")\n'
+            '    _fail("b", code="green_check_invalid")\n'
+        )
+        codes, count, violations = _check_lane_raise_sites("checks.py", valid_snippet)
+        self.assertEqual(
+            (codes, count, violations),
+            ({"checks_failed", "green_check_invalid"}, 2, []),
+        )
+
+        bad_helpers = (
+            (
+                "uncalled_helper",
+                "def _fail(msg, *, code):\n    raise Rejected(msg, code=code)\n",
+            ),
+            (
+                "missing_code_at_call",
+                (
+                    "def _fail(msg, *, code):\n"
+                    "    raise Rejected(msg, code=code)\n"
+                    "def caller():\n"
+                    '    _fail("a")\n'
+                ),
+            ),
+            (
+                "dynamic_code_at_call",
+                (
+                    "def _fail(msg, *, code):\n"
+                    "    raise Rejected(msg, code=code)\n"
+                    "def caller(dyn):\n"
+                    '    _fail("a", code=dyn)\n'
+                ),
+            ),
+            (
+                "unlisted_code_at_call",
+                (
+                    "def _fail(msg, *, code):\n"
+                    "    raise Rejected(msg, code=code)\n"
+                    "def caller():\n"
+                    '    _fail("a", code="not_a_real_code")\n'
+                ),
+            ),
+        )
+        for case_name, snippet in bad_helpers:
+            with self.subTest(case=case_name):
+                _, _, case_violations = _check_lane_raise_sites("checks.py", snippet)
                 self.assertTrue(case_violations, f"expected violation for {case_name}")
 
     def test_prbody_errors_classify_as_pr_plan_rejections_not_internal_error(self):

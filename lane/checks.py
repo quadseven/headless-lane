@@ -3,7 +3,7 @@
 import re
 import sys
 from collections.abc import Iterable, Sequence
-from typing import Any
+from typing import Any, NoReturn
 
 from .errors import Rejected
 
@@ -96,27 +96,37 @@ def _validate_red_result(red: Any, red_res: dict[str, Any] | None) -> None:
         raise Rejected("red check skipped tests", code="red_check_invalid")
 
 
+def _reject_green_with_log(green: Any, message: str, *, code: str) -> NoReturn:
+    """Log the green check output tail to stderr and raise Rejected."""
+    print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
+    raise Rejected(message, code=code)
+
+
 def _validate_green_result(
     green: Any, green_res: dict[str, Any] | None, red_res: dict[str, Any]
 ) -> None:
     """Verify that the green check passed cleanly without losing or skipping tests."""
     if green.returncode != 0:
-        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
-        raise Rejected(
-            "checks fail with the fix (log kept on the lane)", code="checks_failed"
+        _reject_green_with_log(
+            green,
+            "checks fail with the fix (log kept on the lane)",
+            code="checks_failed",
         )
     if green_res is None:
-        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
-        raise Rejected(
+        _reject_green_with_log(
+            green,
             "green check did not emit a parseable unittest summary",
             code="green_check_invalid",
         )
     if green_res["ran"] == 0:
-        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
-        raise Rejected("green check ran 0 unittest cases", code="green_check_invalid")
+        _reject_green_with_log(
+            green,
+            "green check ran 0 unittest cases",
+            code="green_check_invalid",
+        )
     if green_res["status"] != "OK":
-        print((green.stdout + green.stderr)[-1500:], file=sys.stderr)
-        raise Rejected(
+        _reject_green_with_log(
+            green,
             "green check did not record a clean unittest pass",
             code="green_check_invalid",
         )

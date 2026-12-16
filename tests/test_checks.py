@@ -409,6 +409,58 @@ class ValidateGreenResultTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "green_check_invalid")
 
 
+class RejectGreenWithLogTests(unittest.TestCase):
+    """Verify _reject_green_with_log logs the output tail and raises Rejected."""
+
+    def test_short_combined_output_printed_in_full(self):
+        """Print short combined stdout and stderr in full before raising Rejected."""
+        buf = io.StringIO()
+        green = _proc(returncode=1, stdout="out-line\n", stderr="err-line")
+        with (
+            unittest.mock.patch.object(checks.sys, "stderr", buf),
+            self.assertRaises(errors.Rejected) as ctx,
+        ):
+            checks._reject_green_with_log(
+                green, "green check failed", code="checks_failed"
+            )
+        self.assertEqual(str(ctx.exception), "green check failed")
+        self.assertEqual(ctx.exception.code, "checks_failed")
+        self.assertEqual(buf.getvalue(), "out-line\nerr-line\n")
+
+    def test_long_combined_output_truncated_to_last_1500_chars(self):
+        """Print only the final 1500 characters of combined output plus newline."""
+        buf = io.StringIO()
+        stdout = "X" * 1000
+        stderr = "Y" * 900 + "END_TAIL"
+        combined = stdout + stderr
+        green = _proc(returncode=1, stdout=stdout, stderr=stderr)
+        with (
+            unittest.mock.patch.object(checks.sys, "stderr", buf),
+            self.assertRaises(errors.Rejected) as ctx,
+        ):
+            checks._reject_green_with_log(
+                green, "summary missing", code="green_check_invalid"
+            )
+        self.assertEqual(str(ctx.exception), "summary missing")
+        self.assertEqual(ctx.exception.code, "green_check_invalid")
+        self.assertEqual(buf.getvalue(), combined[-1500:] + "\n")
+
+    def test_empty_output_prints_empty_line(self):
+        """Print an empty line when stdout and stderr are both empty."""
+        buf = io.StringIO()
+        green = _proc(returncode=1, stdout="", stderr="")
+        with (
+            unittest.mock.patch.object(checks.sys, "stderr", buf),
+            self.assertRaises(errors.Rejected) as ctx,
+        ):
+            checks._reject_green_with_log(
+                green, "empty output failure", code="green_check_invalid"
+            )
+        self.assertEqual(str(ctx.exception), "empty output failure")
+        self.assertEqual(ctx.exception.code, "green_check_invalid")
+        self.assertEqual(buf.getvalue(), "\n")
+
+
 class TickBoundaryTests(unittest.TestCase):
     """Verify lane.tick exposes only the checks/errors symbols it uses."""
 
