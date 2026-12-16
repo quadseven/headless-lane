@@ -117,5 +117,69 @@ class PeriodicHeartbeat(unittest.TestCase):
             self.assertTrue(all(call[1] == "heartbeat" for call in sent))
 
 
+class EmitHeartbeatTests(unittest.TestCase):
+    """Verify single-tick _emit_heartbeat status refresh and reporting behavior."""
+
+    def _make_cfg(self):
+        """Build a minimal Config for direct _emit_heartbeat unit tests."""
+        return config.load(
+            {
+                "LANE_REPO": "o/r",
+                "LANE_APP_ID": "1",
+                "LANE_INSTALLATION_ID": "2",
+                "LANE_WORKDIR": "/srv/work",
+                "LANE_REPORT_URL": "https://example.com/report",
+            }
+        )
+
+    def test_emit_heartbeat_refreshes_status_and_sends_report(self):
+        """Touch status heartbeat and send heartbeat report with exact arguments."""
+        cfg = self._make_cfg()
+        with (
+            unittest.mock.patch.object(status, "touch_heartbeat") as touch,
+            unittest.mock.patch.object(report, "send") as send,
+        ):
+            heartbeat._emit_heartbeat(cfg, 42, 120)
+        touch.assert_called_once_with(cfg.workdir)
+        send.assert_called_once_with(
+            cfg.report_url,
+            "heartbeat",
+            "#42: agent still working (120s elapsed)",
+            cfg.repo,
+        )
+
+    def test_emit_heartbeat_suppresses_oserror_and_still_sends_report(self):
+        """Suppress OSError from touch_heartbeat and still send heartbeat report."""
+        cfg = self._make_cfg()
+        with (
+            unittest.mock.patch.object(
+                status, "touch_heartbeat", side_effect=OSError("disk full")
+            ) as touch,
+            unittest.mock.patch.object(report, "send") as send,
+        ):
+            heartbeat._emit_heartbeat(cfg, 7, 15)
+        touch.assert_called_once_with(cfg.workdir)
+        send.assert_called_once_with(
+            cfg.report_url,
+            "heartbeat",
+            "#7: agent still working (15s elapsed)",
+            cfg.repo,
+        )
+
+    def test_emit_heartbeat_propagates_non_oserror_without_sending_report(self):
+        """Propagate non-OSError from touch_heartbeat without calling report.send."""
+        cfg = self._make_cfg()
+        with (
+            unittest.mock.patch.object(
+                status, "touch_heartbeat", side_effect=RuntimeError("boom")
+            ) as touch,
+            unittest.mock.patch.object(report, "send") as send,
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            heartbeat._emit_heartbeat(cfg, 9, 30)
+        touch.assert_called_once_with(cfg.workdir)
+        send.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

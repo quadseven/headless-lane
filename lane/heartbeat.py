@@ -8,6 +8,18 @@ from . import report
 from . import status as status_mod
 
 
+def _emit_heartbeat(cfg, issue_number: int, elapsed: int) -> None:
+    """Refresh persisted heartbeat timestamp and send one heartbeat report."""
+    with contextlib.suppress(OSError):
+        status_mod.touch_heartbeat(cfg.workdir)
+    report.send(
+        cfg.report_url,
+        "heartbeat",
+        f"#{issue_number}: agent still working ({elapsed}s elapsed)",
+        cfg.repo,
+    )
+
+
 @contextlib.contextmanager
 def heartbeat(cfg, issue_number: int, interval=None):
     """Emit periodic heartbeat chat updates and refresh persisted heartbeat time."""
@@ -22,14 +34,7 @@ def heartbeat(cfg, issue_number: int, interval=None):
         """Wait for each period and send heartbeat status and chat updates."""
         while not stop.wait(period):
             elapsed = int(time.monotonic() - started)
-            with contextlib.suppress(OSError):
-                status_mod.touch_heartbeat(cfg.workdir)
-            report.send(
-                cfg.report_url,
-                "heartbeat",
-                f"#{issue_number}: agent still working ({elapsed}s elapsed)",
-                cfg.repo,
-            )
+            _emit_heartbeat(cfg, issue_number, elapsed)
 
     t = threading.Thread(target=beat, daemon=True)
     t.start()
