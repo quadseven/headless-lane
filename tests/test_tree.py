@@ -1,5 +1,6 @@
 """Unit tests for lane.tree filesystem helpers and module boundaries."""
 
+import errno
 import os
 import pathlib
 import shutil
@@ -908,6 +909,70 @@ class CheckAgentFileHelpersTests(unittest.TestCase):
                     (os.path.join(work, "pkg/diff_content.py"), diff_content_path),
                 ],
             )
+
+
+class StageChangedFileTests(unittest.TestCase):
+    """Verify _stage_changed_file containment checks and symlink-safe staging."""
+
+    def test_stage_changed_file_copies_nested_regular_file_and_creates_parents(self):
+        """Create missing parent dirs in snap and write exact bytes for nested files."""
+        with tempfile.TemporaryDirectory() as d:
+            agent = os.path.join(d, "agent")
+            snap = os.path.join(d, "snap")
+            os.makedirs(os.path.join(agent, "pkg/sub/deep"))
+            os.makedirs(snap)
+            payload = b"\x00header\nline2\xff\n"
+            pathlib.Path(agent, "pkg/sub/deep/mod.bin").write_bytes(payload)
+
+            tree._stage_changed_file(
+                agent, os.path.realpath(agent), snap, "pkg/sub/deep/mod.bin"
+            )
+
+            staged = pathlib.Path(snap, "pkg/sub/deep/mod.bin")
+            self.assertTrue(staged.is_file())
+            self.assertEqual(staged.read_bytes(), payload)
+
+    def test_stage_changed_file_rejects_paths_resolving_outside_real_agent(self):
+        """Reject traversal and external symlinks without creating destination files."""
+        with tempfile.TemporaryDirectory() as d:
+            agent = os.path.join(d, "agent")
+            snap = os.path.join(d, "staging", "snap")
+            os.makedirs(os.path.join(agent, "pkg"))
+            os.makedirs(snap)
+            outside = pathlib.Path(d, "outside.bin")
+            outside.write_bytes(b"outside-data\n")
+            os.symlink(outside, os.path.join(agent, "pkg/escape.bin"))
+            real_agent = os.path.realpath(agent)
+
+            for rel in ("../outside.bin", "pkg/escape.bin"):
+                with self.subTest(rel=rel):
+                    with self.assertRaises(Rejected) as ctx:
+                        tree._stage_changed_file(agent, real_agent, snap, rel)
+                    self.assertEqual(ctx.exception.code, "path_outside_agent_copy")
+                    self.assertEqual(
+                        str(ctx.exception),
+                        "a changed file resolves outside the agent copy: " + rel,
+                    )
+                    self.assertFalse(pathlib.Path(snap, rel).exists())
+                    self.assertEqual(os.listdir(snap), [])
+
+    def test_stage_changed_file_rejects_in_tree_symlink_via_read_nofollow(self):
+        """Reject symlinks targeting inside real_agent with ELOOP and no staged file."""
+        with tempfile.TemporaryDirectory() as d:
+            agent = os.path.join(d, "agent")
+            snap = os.path.join(d, "snap")
+            os.makedirs(os.path.join(agent, "pkg"))
+            os.makedirs(snap)
+            target = pathlib.Path(agent, "pkg/target.bin")
+            target.write_bytes(b"target-bytes\n")
+            os.symlink(target, os.path.join(agent, "pkg/link.bin"))
+
+            with self.assertRaises(OSError) as ctx:
+                tree._stage_changed_file(
+                    agent, os.path.realpath(agent), snap, "pkg/link.bin"
+                )
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            self.assertFalse(pathlib.Path(snap, "pkg/link.bin").exists())
 
 
 if __name__ == "__main__":
