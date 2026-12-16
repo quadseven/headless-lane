@@ -160,6 +160,81 @@ class NeutralTests(unittest.TestCase):
                 self.assertEqual(prbody.neutral(raw), expected)
 
 
+class ValidatePlanTests(unittest.TestCase):
+    """Direct unit tests for normalizing and validating PR plan dicts."""
+
+    def test_normalizes_and_neutralizes_valid_plan(self):
+        """Normalize whitespace, uppercase size, filter blanks, and neutralize refs."""
+        raw_plan = {
+            "why": "  Follow up on #12 and https://github.com/o/r/issues/5  ",
+            "summary": [
+                "",
+                "   ",
+                "  Update GH-9 handling  ",
+                "  Keep owner/repo#3 intact  ",
+            ],
+            "acceptance": [
+                "  ",
+                " Handles #1 ",
+                "",
+                " Handles GH-2 ",
+                " Passes checks ",
+            ],
+            "size": "  s  ",
+            "out_of_scope": "  Unrelated #99 changes  ",
+        }
+        result = prbody._validate_plan(raw_plan)
+        self.assertEqual(
+            result,
+            (
+                "Follow up on issue 12 and (link removed)",
+                ["Update issue 9 handling", "Keep issue 3 intact"],
+                ["Handles issue 1", "Handles issue 2", "Passes checks"],
+                "S",
+                "Unrelated issue 99 changes",
+            ),
+        )
+
+    def test_rejects_missing_or_invalid_fields(self):
+        """Raise InvalidPlan with invalid_pr_plan for each invalid plan field."""
+        bad_cases = (
+            ("missing why", dict(VALID_PLAN, why="   "), "no why"),
+            ("empty summary", dict(VALID_PLAN, summary=["", "  "]), "no summary"),
+            (
+                "too few acceptance after blank filtering",
+                dict(VALID_PLAN, acceptance=["one", "   ", "two", ""]),
+                "fewer than 3 acceptance criteria",
+            ),
+            (
+                "invalid size",
+                dict(VALID_PLAN, size="XL"),
+                "size not one of XS/S/M/L",
+            ),
+            (
+                "missing out_of_scope",
+                dict(VALID_PLAN, out_of_scope="  "),
+                "no out of scope",
+            ),
+        )
+        for label, plan, expected_msg in bad_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(prbody.InvalidPlan) as ctx:
+                    prbody._validate_plan(plan)
+                self.assertEqual(ctx.exception.code, "invalid_pr_plan")
+                self.assertIn(expected_msg, str(ctx.exception))
+
+    def test_collects_all_validation_problems_in_order(self):
+        """Report all missing fields in order for an empty plan dict."""
+        with self.assertRaises(prbody.InvalidPlan) as ctx:
+            prbody._validate_plan({})
+        self.assertEqual(ctx.exception.code, "invalid_pr_plan")
+        self.assertEqual(
+            str(ctx.exception),
+            "PR plan rejected: no why, no summary, fewer than 3 acceptance criteria,"
+            " size not one of XS/S/M/L, no out of scope",
+        )
+
+
 class RenderTests(unittest.TestCase):
     """Tests for validating and rendering pull request plan bodies."""
 

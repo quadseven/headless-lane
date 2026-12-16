@@ -51,7 +51,8 @@ def neutral(text) -> str:
     return re.sub(r"([\w.-]+/[\w.-]+)?#(\d+)", r"issue \2", text)
 
 
-def render(issue_number: int, plan: dict) -> str:
+def _validate_plan(plan: dict) -> tuple[str, list[str], list[str], str, str]:
+    """Normalize and validate PR plan fields before rendering the PR body."""
     why = neutral(plan.get("why", ""))
     summary = [neutral(s) for s in plan.get("summary", []) if str(s).strip()]
     criteria = [neutral(s) for s in plan.get("acceptance", []) if str(s).strip()]
@@ -69,7 +70,16 @@ def render(issue_number: int, plan: dict) -> str:
     if not out_of_scope:
         problems.append("no out of scope")
     if problems:
-        raise InvalidPlan("PR plan rejected: " + ", ".join(problems), code="invalid_pr_plan")
+        raise InvalidPlan(
+            "PR plan rejected: " + ", ".join(problems),
+            code="invalid_pr_plan",
+        )
+    return why, summary, criteria, size, out_of_scope
+
+
+def render(issue_number: int, plan: dict) -> str:
+    """Render a validated PR plan into the fleet's pull request body format."""
+    why, summary, criteria, size, out_of_scope = _validate_plan(plan)
     body = [
         "## Why", "", why, "",
         "## Summary", "", *("- " + s for s in summary), "",
@@ -78,11 +88,14 @@ def render(issue_number: int, plan: dict) -> str:
         "## Out of scope", "", out_of_scope, "",
         f"Refs #{issue_number}", "",
         (
-            "Opened by headless-lane, a coding-agent worker lane running on a Fly.io Sprite."
-            " It never merges; a person reviews and merges."
+            "Opened by headless-lane, a coding-agent worker lane running on a"
+            " Fly.io Sprite. It never merges; a person reviews and merges."
         ),
     ]
     text = "\n".join(body)
     if CLOSING.search(text):
-        raise InvalidPlan("PR plan rejected: closing keyword", code="pr_plan_closing_keyword")
+        raise InvalidPlan(
+            "PR plan rejected: closing keyword",
+            code="pr_plan_closing_keyword",
+        )
     return text
