@@ -430,19 +430,6 @@ def _acquire_tick_lock(workdir: str):
     return lock
 
 
-def _check_issue_trust(gh, number: int, label: str):
-    """Return ``(reason, visible)`` via ``gh.check_trust`` with legacy fallback."""
-    attrs = set(getattr(gh, "__dict__", ())) | set(getattr(gh, "_mock_children", ()))
-    if "untrusted_reason" in attrs and "check_trust" not in attrs:
-        reason = gh.untrusted_reason(number, label)
-        return reason, getattr(gh, "visible", None) if reason is None else None
-    check_fn = getattr(gh, "check_trust", None)
-    if callable(check_fn):
-        return check_fn(number, label)
-    reason = gh.untrusted_reason(number, label)
-    return reason, getattr(gh, "visible", None) if reason is None else None
-
-
 def _select_eligible_issue(cfg, gh, queue):
     """Return (issue_or_none, skipped_numbers, last_skip) for the oldest eligible."""
     skipped_numbers = set()
@@ -451,10 +438,16 @@ def _select_eligible_issue(cfg, gh, queue):
         chunk = queue[offset : offset + _TRUST_PREFETCH_CHUNK]
         gh.prefetch_trust_views([candidate["number"] for candidate in chunk])
         for candidate in chunk:
-            why_not, rendered = _check_issue_trust(gh, candidate["number"], cfg.label)
+            why_not, rendered = gh.check_trust(candidate["number"], cfg.label)
             if why_not is None:
-                status_mod.clear_skip(cfg.workdir, candidate["number"])
-                if isinstance(rendered, dict):
+                if (
+                    not isinstance(rendered, dict)
+                    or not isinstance(rendered.get("title"), str)
+                    or not isinstance(rendered.get("body"), str)
+                ):
+                    why_not = "verified issue missing rendered title/body"
+                else:
+                    status_mod.clear_skip(cfg.workdir, candidate["number"])
                     # The agent reads GitHub's own rendered text from the
                     # verified GraphQL snapshot.
                     candidate = dict(
@@ -462,7 +455,7 @@ def _select_eligible_issue(cfg, gh, queue):
                         title=rendered["title"],
                         body=rendered["body"],
                     )
-                return candidate, skipped_numbers, last_skip
+                    return candidate, skipped_numbers, last_skip
             code, summary = _report_skip(cfg, candidate["number"], why_not)
             skipped_numbers.add(candidate["number"])
             last_skip = (candidate["number"], code, summary)

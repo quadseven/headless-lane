@@ -326,15 +326,21 @@ class TickHelpers(unittest.TestCase):
             status.record_skip(d, 12, "edited_after_label", status.SKIP_REASONS["edited_after_label"])
             queue = [{"number": n} for n in range(1, 13)]
             gh = unittest.mock.Mock()
-            gh.untrusted_reason.side_effect = [
-                "edited after it was labelled" if n < 12 else None for n in range(1, 13)
+            gh.check_trust.side_effect = [
+                ("edited after it was labelled", None)
+                if n < 12
+                else (None, {"title": "Verified 12", "body": "Verified body 12"})
+                for n in range(1, 13)
             ]
 
             with unittest.mock.patch.object(tick.report, "send"), \
                     unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
                 issue, skipped, last_skip = tick._select_eligible_issue(cfg, gh, queue)
 
-            self.assertEqual(issue, {"number": 12})
+            self.assertEqual(
+                issue,
+                {"number": 12, "title": "Verified 12", "body": "Verified body 12"},
+            )
             self.assertEqual(skipped, set(range(1, 12)))
             self.assertEqual(last_skip[0], 11)
             self.assertEqual(last_skip[1], "edited_after_label")
@@ -349,7 +355,10 @@ class TickHelpers(unittest.TestCase):
             cfg = _make_cfg(d)
             queue = [{"number": 1}, {"number": 2}]
             gh = unittest.mock.Mock()
-            gh.untrusted_reason.side_effect = ["no label event", "retitled after it was labelled"]
+            gh.check_trust.side_effect = [
+                ("no label event", None),
+                ("retitled after it was labelled", None),
+            ]
 
             with unittest.mock.patch.object(tick.report, "send"), \
                     unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()):
@@ -538,6 +547,35 @@ class TickHelpers(unittest.TestCase):
             self.assertEqual(passed_issue["title"], "GraphQL title")
             self.assertEqual(passed_issue["body"], "GraphQL body")
             self.assertFalse(hasattr(stub_gh, "visible"))
+
+    def test_tick_fails_closed_when_check_trust_returns_none_rendered(self):
+        """tick() fails closed and never calls work_one when rendered is None."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d)
+            raw_issue = {
+                "number": 19,
+                "title": "Raw untrusted title",
+                "body": "Raw untrusted body",
+                "html_url": "https://example.com/o/r/issues/19",
+            }
+            gh = unittest.mock.Mock()
+            gh.queue.return_value = [raw_issue]
+            gh.check_trust.return_value = (None, None)
+
+            with (
+                unittest.mock.patch.object(tick, "GitHub", return_value=gh),
+                unittest.mock.patch.object(tick, "work_one") as work_one,
+                unittest.mock.patch.object(tick.report, "send"),
+                unittest.mock.patch.object(tick.sys, "stderr", io.StringIO()),
+            ):
+                outcome = tick.tick(cfg)
+
+            self.assertEqual(outcome, "idle")
+            work_one.assert_not_called()
+            state = status.load(d)
+            self.assertEqual(state["last"]["outcome"], "idle")
+            self.assertEqual(state["last"]["issue_number"], 19)
+            self.assertEqual(state["last"]["reason_code"], "untrusted_issue")
 
 
 if __name__ == "__main__":

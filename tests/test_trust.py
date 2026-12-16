@@ -726,10 +726,10 @@ class TrustGateSkips(unittest.TestCase):
             }
             fake_gh = unittest.mock.Mock()
             fake_gh.queue.return_value = [issue]
-            fake_gh.untrusted_reason.side_effect = [
-                "edited after it was labelled",
-                "edited after it was labelled",
-                "retitled after it was labelled",
+            fake_gh.check_trust.side_effect = [
+                ("edited after it was labelled", None),
+                ("edited after it was labelled", None),
+                ("retitled after it was labelled", None),
             ]
             sent = []
             with (
