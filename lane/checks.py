@@ -42,11 +42,8 @@ _UNITTEST_SUMMARY: re.Pattern[str] = re.compile(
 )
 
 
-def parse_unittest_result(stderr: str | None) -> dict[str, Any] | None:
-    """Parse unittest's final summary footer from stderr, or return None."""
-    match = _UNITTEST_SUMMARY.search(stderr or "")
-    if not match:
-        return None
+def _parse_unittest_details(details: str | None) -> dict[str, int] | None:
+    """Parse comma-separated unittest detail counts, or return None if invalid."""
     counts = {
         "failures": 0,
         "errors": 0,
@@ -54,13 +51,24 @@ def parse_unittest_result(stderr: str | None) -> dict[str, Any] | None:
         "expected failures": 0,
         "unexpected successes": 0,
     }
-    details = match.group("details")
-    if details:
-        for part in details.split(","):
-            key, sep, val = part.strip().partition("=")
-            if not (sep and key in counts and val.isdigit()):
-                return None
-            counts[key] = int(val)
+    if not details:
+        return counts
+    for part in details.split(","):
+        key, sep, val = part.strip().partition("=")
+        if not (sep and key in counts and val.isdigit()):
+            return None
+        counts[key] = int(val)
+    return counts
+
+
+def parse_unittest_result(stderr: str | None) -> dict[str, Any] | None:
+    """Parse unittest's final summary footer from stderr, or return None."""
+    match = _UNITTEST_SUMMARY.search(stderr or "")
+    if not match:
+        return None
+    counts = _parse_unittest_details(match.group("details"))
+    if counts is None:
+        return None
     return {
         "ran": int(match.group("ran")),
         "status": match.group("status"),

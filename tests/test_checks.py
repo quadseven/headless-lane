@@ -125,6 +125,75 @@ class ChangeSet(unittest.TestCase):
         self.assertIn(" -P ", f" {cfg.check_cmd} ")
 
 
+class ParseUnittestDetailsTests(unittest.TestCase):
+    """Verify parsing of parenthetical unittest summary detail strings."""
+
+    def test_none_and_empty_return_zeroed_counts(self):
+        """Return all five unittest detail keys initialized to zero when empty."""
+        expected = {
+            "failures": 0,
+            "errors": 0,
+            "skipped": 0,
+            "expected failures": 0,
+            "unexpected successes": 0,
+        }
+        for details in (None, ""):
+            with self.subTest(details=details):
+                self.assertEqual(checks._parse_unittest_details(details), expected)
+
+    def test_parses_single_and_multi_key_details_with_spaces(self):
+        """Parse single and multi-key details including spaced keys and whitespace."""
+        cases = (
+            (
+                "failures=3",
+                {
+                    "failures": 3,
+                    "errors": 0,
+                    "skipped": 0,
+                    "expected failures": 0,
+                    "unexpected successes": 0,
+                },
+            ),
+            (
+                "  expected failures=1, unexpected successes=2  ",
+                {
+                    "failures": 0,
+                    "errors": 0,
+                    "skipped": 0,
+                    "expected failures": 1,
+                    "unexpected successes": 2,
+                },
+            ),
+            (
+                " failures=1 , errors=2 , skipped=3 , "
+                "expected failures=4 , unexpected successes=5 ",
+                {
+                    "failures": 1,
+                    "errors": 2,
+                    "skipped": 3,
+                    "expected failures": 4,
+                    "unexpected successes": 5,
+                },
+            ),
+        )
+        for details, expected in cases:
+            with self.subTest(details=details):
+                self.assertEqual(checks._parse_unittest_details(details), expected)
+
+    def test_returns_none_for_invalid_details(self):
+        """Return None when any detail entry is malformed or has an invalid value."""
+        for details in (
+            "failures",
+            "unknown=1",
+            "failures=abc",
+            "failures=-1",
+            "failures=1,",
+            "failures=1, ",
+        ):
+            with self.subTest(details=details):
+                self.assertIsNone(checks._parse_unittest_details(details))
+
+
 class ParseUnittestResultTests(unittest.TestCase):
     """Verify parsing of unittest summary footers."""
 
