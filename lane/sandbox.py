@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 
+from . import deadline as deadline_mod
 from . import tree
 from .checks import (
     _validate_green_result,
@@ -30,6 +31,7 @@ from .sprite import SOCK
 _REAP_MAX_ATTEMPTS = 50
 _REAP_POLL_INTERVAL = 0.1
 _REAP_CMD_TIMEOUT = 10
+_CHOWN_TIMEOUT = 30
 
 
 def _build_agent_user_cmd(
@@ -195,7 +197,8 @@ def _run_check_phase(cfg, work, snap, files, gone, timeout, run_as):
         tree.apply_changes(snap, check_dir, files, gone)
         if cfg.agent_user:
             chown_cmd = ["chown", "-R", cfg.agent_user, check_dir]
-            subprocess.run(chown_cmd, check=True)  # noqa: S603, RUF100
+            chown_timeout = min(_CHOWN_TIMEOUT, timeout)
+            subprocess.run(chown_cmd, check=True, timeout=chown_timeout)
         check = (
             "export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 "
             "PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1; "
@@ -206,7 +209,18 @@ def _run_check_phase(cfg, work, snap, files, gone, timeout, run_as):
         shutil.rmtree(check_dir, ignore_errors=True)
 
 
-def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout, *, runner=None):
+def prove_red_green(
+    cfg,
+    work,
+    snap,
+    changed,
+    deleted,
+    tests,
+    timeout,
+    *,
+    runner=None,
+    deadline: float | None = None,
+):
     """The new tests must fail on the base tree and the whole check must pass after.
 
     Both runs execute agent-written code, so both run as the agent user in
@@ -222,10 +236,16 @@ def prove_red_green(cfg, work, snap, changed, deleted, tests, timeout, *, runner
 
     run_as = as_agent if runner is None else runner
 
-    red = _run_check_phase(cfg, work, snap, red_changed, red_deleted, timeout, run_as)
+    red_timeout = deadline_mod.require_budget(deadline, timeout, "red check")
+    red = _run_check_phase(
+        cfg, work, snap, red_changed, red_deleted, red_timeout, run_as
+    )
     red_res = parse_unittest_result(red.stderr)
     _validate_red_result(red, red_res)
 
-    green = _run_check_phase(cfg, work, snap, changed, deleted, timeout, run_as)
+    green_timeout = deadline_mod.require_budget(deadline, timeout, "green check")
+    green = _run_check_phase(
+        cfg, work, snap, changed, deleted, green_timeout, run_as
+    )
     green_res = parse_unittest_result(green.stderr)
     _validate_green_result(green, green_res, red_res)

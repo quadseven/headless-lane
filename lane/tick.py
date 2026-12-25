@@ -18,9 +18,9 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 
 from . import config as config_mod
+from . import deadline as deadline_mod
 from . import prbody, reasons, report, sandbox, tree
 from . import status as status_mod
 from .checks import split_changes
@@ -124,7 +124,11 @@ def rebuild_agent_home(cfg):
             os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
             shutil.copyfile(src, dst)
             os.chmod(dst, 0o600)
-    subprocess.run(["chown", "-R", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home], check=True)
+    subprocess.run(
+        ["chown", "-R", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home],
+        check=True,
+        timeout=_CHOWN_TIMEOUT,
+    )
 
 
 def wipe_agent_home(cfg):
@@ -133,7 +137,11 @@ def wipe_agent_home(cfg):
     home = os.path.expanduser("~" + cfg.agent_user)
     shutil.rmtree(home, ignore_errors=True)
     os.makedirs(home, mode=0o700)
-    subprocess.run(["chown", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home], check=True)
+    subprocess.run(
+        ["chown", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home],
+        check=True,
+        timeout=_CHOWN_TIMEOUT,
+    )
 
 
 def _is_newer_same_login(data: bytes, template_path: str) -> bool:
@@ -202,11 +210,14 @@ def run_agent(cfg, agent_dir, issue, timeout):
 # -- the tick ------------------------------------------------------------------
 
 _TRUST_PREFETCH_CHUNK = 10
+_CHOWN_TIMEOUT = 30
+_CHECK_PHASE_TIMEOUT = 300
+_STOP_COMMENT_TIMEOUT = 10
 
 
-def _time_left(deadline: float) -> int:
-    """Seconds remaining until deadline, floored at 30 seconds."""
-    return max(30, int(deadline - time.time()))
+def _time_left(deadline: float) -> float:
+    """Monotonic seconds remaining until deadline, clamped at zero."""
+    return deadline_mod.remaining(deadline)
 
 
 def _claim_issue(cfg, gh, issue) -> None:
@@ -227,7 +238,9 @@ def _claim_issue(cfg, gh, issue) -> None:
     )
 
 
-def _prepare_workspace(cfg, gh, issue_number: int) -> tuple[str, str, str, str, str]:
+def _prepare_workspace(
+    cfg, gh, issue_number: int, deadline: float | None = None
+) -> tuple[str, str, str, str, str]:
     """Clone the repository for the lane and create the agent's plain-file copy."""
     # The lane's clone: root-owned, the only place git ever runs.
     status_mod.update_active(cfg.workdir, issue_number=issue_number, stage="cloning")
@@ -242,15 +255,23 @@ def _prepare_workspace(cfg, gh, issue_number: int) -> tuple[str, str, str, str, 
             ["clone", "--quiet", "--depth", "50", "--branch", base, remote, work],
             cfg.workdir,
             token=gh.token,
+            deadline=deadline,
         )
         branch = f"lane/issue-{issue_number}"
-        git(["switch", "-c", branch], work)
+        git(["switch", "-c", branch], work, deadline=deadline)
 
         # The agent's copy: plain files, no .git, owned by the agent user.
         os.makedirs(cfg.sandbox, exist_ok=True)
         tree.tree_copy(work, agent_dir)
         if cfg.agent_user:
-            subprocess.run(["chown", "-R", cfg.agent_user, agent_dir], check=True)
+            chown_timeout = deadline_mod.require_budget(
+                deadline, _CHOWN_TIMEOUT, "chown"
+            )
+            subprocess.run(
+                ["chown", "-R", cfg.agent_user, agent_dir],
+                check=True,
+                timeout=chown_timeout,
+            )
     except BaseException:
         shutil.rmtree(agent_dir, ignore_errors=True)
         shutil.rmtree(work, ignore_errors=True)
@@ -268,8 +289,9 @@ def _run_agent_phase(cfg, agent_dir: str, issue: dict, deadline: float) -> str:
         f"#{issue_number}: agent is writing the failing test",
         cfg.repo,
     )
+    agent_timeout = deadline_mod.require_budget(deadline, operation="agent")
     with heartbeat(cfg, issue_number):
-        return run_agent(cfg, agent_dir, issue, _time_left(deadline))
+        return run_agent(cfg, agent_dir, issue, agent_timeout)
 
 
 def _snapshot_and_prove_changes(
@@ -283,13 +305,20 @@ def _snapshot_and_prove_changes(
     """Snapshot agent changes, prove red/green, sync back, and check for drift."""
     try:
         changed, deleted = tree.snapshot(
-            agent_dir, work, snap
+            agent_dir, work, snap, deadline=deadline
         )  # agent processes are reaped
     finally:
         shutil.rmtree(agent_dir, ignore_errors=True)
     tests, other = split_changes(changed + deleted, deleted)
     sandbox.prove_red_green(
-        cfg, work, snap, changed, deleted, tests, min(300, _time_left(deadline))
+        cfg,
+        work,
+        snap,
+        changed,
+        deleted,
+        tests,
+        _CHECK_PHASE_TIMEOUT,
+        deadline=deadline,
     )
     report.send(
         cfg.report_url,
@@ -304,7 +333,7 @@ def _snapshot_and_prove_changes(
         cfg.repo,
     )
     tree.sync_back(snap, work, changed, deleted)
-    if sorted(changed_files(work)) != sorted(changed + deleted):
+    if sorted(changed_files(work, deadline=deadline)) != sorted(changed + deleted):
         raise Rejected(
             "the change set moved between the check and the commit",
             code="changeset_drifted",
@@ -352,6 +381,7 @@ def _publish_pull_request(
     remote: str,
     branch: str,
     body: str,
+    deadline: float | None = None,
 ) -> dict:
     """Commit, push, open the pull request, comment on the issue, and report."""
     issue_number = issue["number"]
@@ -359,12 +389,24 @@ def _publish_pull_request(
     gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)  # fresh token for the push
     slug = gh.app_slug(cfg.app_id, cfg.key_path)
     ident = gh.bot_identity(slug)
-    git(["add", "--all"], work)
+    git(["add", "--all"], work, deadline=deadline)
     title = prbody.neutral(issue["title"])[:72]
     if prbody.CLOSING.search(title):
-        raise Rejected("issue title carries a closing keyword", code="title_closing_keyword")
-    git(["commit", "--quiet", "-m", title, "-m", f"Refs #{issue_number}"], work, ident=ident)
-    git(["push", "--quiet", remote, f"HEAD:refs/heads/{branch}"], work, token=gh.token)
+        raise Rejected(
+            "issue title carries a closing keyword", code="title_closing_keyword"
+        )
+    git(
+        ["commit", "--quiet", "-m", title, "-m", f"Refs #{issue_number}"],
+        work,
+        ident=ident,
+        deadline=deadline,
+    )
+    git(
+        ["push", "--quiet", remote, f"HEAD:refs/heads/{branch}"],
+        work,
+        token=gh.token,
+        deadline=deadline,
+    )
     pr = gh.open_pr(branch, base, title, body)
     gh.comment(issue_number, f"Pull request opened: {pr['html_url']}")
     report.send(
@@ -383,14 +425,14 @@ def work_one(cfg, gh, issue, deadline):
     agent_dir = None
     try:
         work, agent_dir, base, remote, branch = _prepare_workspace(
-            cfg, gh, issue_number
+            cfg, gh, issue_number, deadline=deadline
         )
         plan_text = _run_agent_phase(cfg, agent_dir, issue, deadline)
         body = _verify_and_build_pr_body(
             cfg, issue_number, work, agent_dir, plan_text, deadline
         )
         return _publish_pull_request(
-            cfg, gh, issue, work, base, remote, branch, body
+            cfg, gh, issue, work, base, remote, branch, body, deadline=deadline
         )
     finally:
         snap = work + ".snap" if work else None
@@ -421,6 +463,15 @@ def _acquire_tick_lock(workdir: str):
         lock.close()
         raise
     return lock
+
+
+def _release_tick_lock(lock) -> None:
+    """Explicitly unlock and close an acquired tick lock file descriptor."""
+    try:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        lock.close()
 
 
 def _evaluate_candidate(cfg, gh, candidate) -> tuple[dict | None, str | None]:
@@ -479,6 +530,7 @@ def _record_stopped_issue(cfg, gh, issue_number: int, err: BaseException) -> str
     print(f"stopped on #{issue_number}: {err!r}", file=sys.stderr)  # full detail: lane log only
     code, summary = reasons.classify_error(err)
     report.send(cfg.report_url, "error", f"#{issue_number}: stopped ({code}): {summary}", cfg.repo)
+    gh.deadline = deadline_mod.make_deadline(_STOP_COMMENT_TIMEOUT)
     with contextlib.suppress(Exception):
         gh.comment(
             issue_number,
@@ -518,9 +570,9 @@ def tick(cfg=None):
     current_issue = None
     try:
         status_mod.start_tick(cfg.workdir, stage="queue")
-        deadline = time.time() + cfg.max_minutes * 60
-        gh = GitHub(cfg.api, cfg.repo)
-        with hold():
+        deadline = deadline_mod.make_deadline(cfg.max_minutes * 60)
+        gh = GitHub(cfg.api, cfg.repo, deadline=deadline)
+        with hold(deadline=deadline):
             gh.mint(cfg.app_id, cfg.installation_id, cfg.key_path)
             queue = gh.queue(cfg.label, cfg.claimed_label)
             if not queue:
@@ -546,7 +598,7 @@ def tick(cfg=None):
         _record_crashed_tick(cfg, current_issue, err)
         raise
     finally:
-        lock.close()
+        _release_tick_lock(lock)
 
 
 if __name__ == "__main__":

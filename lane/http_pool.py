@@ -96,6 +96,9 @@ def _acquire_conn(
     if entry is not None:
         conn, last_used = entry
         if conn.sock is not None and (time.monotonic() - last_used) <= ttl:
+            conn.timeout = timeout
+            if hasattr(conn.sock, "settimeout"):
+                conn.sock.settimeout(timeout)
             return conn, True
         _close_conn(conn)
     return conn_factory(host, port, timeout), False

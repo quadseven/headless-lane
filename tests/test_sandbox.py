@@ -680,8 +680,8 @@ class RunCheckPhaseTests(unittest.TestCase):
                 events.append(("apply", dst))
                 return real_apply(src, dst, files, gone)
 
-            def spy_chown(cmd, *, check=False):
-                events.append(("chown", cmd, check))
+            def spy_chown(cmd, *, check=False, timeout=None):
+                events.append(("chown", cmd, check, timeout))
                 return _proc(0)
 
             def fake_run_as(run_cfg, shell_cmd, cwd, timeout, offline=False):
@@ -702,7 +702,12 @@ class RunCheckPhaseTests(unittest.TestCase):
             check_dir = events[0][1]
             self.assertEqual(
                 events[1],
-                ("chown", ["chown", "-R", "lane-agent", check_dir], True),
+                (
+                    "chown",
+                    ["chown", "-R", "lane-agent", check_dir],
+                    True,
+                    sandbox._CHOWN_TIMEOUT,
+                ),
             )
             self.assertEqual(events[2], ("run_as", check_dir, True))
             self.assertFalse(os.path.exists(check_dir))

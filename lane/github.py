@@ -11,34 +11,52 @@ import time
 import urllib.parse
 import urllib.request
 
+from . import deadline as deadline_mod
 from . import http_pool, sanitize, trust
 from .errors import GitHubAPIError, GitHubRequestError
+
+_OPENSSL_TIMEOUT = 10
 
 
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def app_jwt(app_id: str, key_path: str, now=None) -> str:
+def app_jwt(
+    app_id: str, key_path: str, now=None, *, timeout: float = _OPENSSL_TIMEOUT
+) -> str:
     """An RS256 JWT for the App, signed with openssl (no third-party crypto)."""
     now = int(time.time() if now is None else now)
     header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
-    claims = _b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}).encode())
+    claims = _b64url(
+        json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}).encode()
+    )
     signing_input = (header + "." + claims).encode()
     sig = subprocess.run(
         ["openssl", "dgst", "-sha256", "-sign", key_path, "-binary"],
-        input=signing_input, capture_output=True, check=True,
+        input=signing_input,
+        capture_output=True,
+        check=True,
+        timeout=timeout,
     ).stdout
     return header + "." + claims + "." + _b64url(sig)
 
 
 class GitHub:
-    def __init__(self, api: str, repo: str, token: str = "", opener=None):
+    def __init__(
+        self,
+        api: str,
+        repo: str,
+        token: str = "",
+        opener=None,
+        deadline: float | None = None,
+    ):
         self.api = api.rstrip("/")
         self.repo = repo
         self.token = token
         self._opener = opener
         self._open = opener or urllib.request.urlopen
+        self.deadline = deadline
         self._permissions = {}
         self._trust_views = {}
         self.visible = None
@@ -72,16 +90,19 @@ class GitHub:
         if data is not None:
             headers["Content-Type"] = "application/json"
 
+        timeout = deadline_mod.require_budget(
+            self.deadline, http_pool._TIMEOUT, f"GitHub {method}"
+        )
         if self._opener is not None or http_pool._uses_https_proxy(parsed):
             open_fn = (
                 self._opener if self._opener is not None else urllib.request.urlopen
             )
             status_code, raw = http_pool._opener_request(
-                open_fn, url, method, headers, data, timeout=http_pool._TIMEOUT
+                open_fn, url, method, headers, data, timeout=timeout
             )
         else:
             status_code, raw = http_pool._pooled_https_request(
-                method, parsed, headers, data, timeout=http_pool._TIMEOUT
+                method, parsed, headers, data, timeout=timeout
             )
 
         if status_code >= 400:
@@ -91,8 +112,16 @@ class GitHub:
             return None
         return json.loads(raw) if raw else None
 
+    def _app_jwt(self, app_id: str, key_path: str) -> str:
+        if self.deadline is None:
+            return app_jwt(app_id, key_path)
+        jwt_timeout = deadline_mod.require_budget(
+            self.deadline, _OPENSSL_TIMEOUT, "openssl"
+        )
+        return app_jwt(app_id, key_path, timeout=jwt_timeout)
+
     def mint(self, app_id: str, installation_id: str, key_path: str) -> str:
-        jwt = app_jwt(app_id, key_path)
+        jwt = self._app_jwt(app_id, key_path)
         out = self.call("POST", f"/app/installations/{installation_id}/access_tokens",
                         body={}, auth="Bearer " + jwt)
         self.token = out["token"]
@@ -200,7 +229,8 @@ class GitHub:
         return name, f"{user['id']}+{name}@users.noreply.github.com"
 
     def app_slug(self, app_id: str, key_path: str) -> str:
-        return self.call("GET", "/app", auth="Bearer " + app_jwt(app_id, key_path))["slug"]
+        jwt = self._app_jwt(app_id, key_path)
+        return self.call("GET", "/app", auth="Bearer " + jwt)["slug"]
 
 
 def pick_unclaimed(issues, claimed_label: str):
