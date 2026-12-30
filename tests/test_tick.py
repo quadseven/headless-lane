@@ -96,12 +96,15 @@ class RunAgentTests(unittest.TestCase):
                     sandbox, "as_agent", return_value=completed
                 ) as run_as,
             ):
-                result = tick.run_agent(cfg, agent_dir, issue, timeout=60)
+                with unittest.mock.patch.object(
+                    tick.deadline_mod.time, "monotonic", return_value=100.0
+                ):
+                    result = tick.run_agent(cfg, agent_dir, issue, timeout=60)
 
             self.assertEqual(result, "agent final answer")
-            rebuild.assert_called_once_with(cfg)
+            rebuild.assert_called_once_with(cfg, deadline=160.0)
             keep_login.assert_called_once_with(cfg)
-            wipe.assert_called_once_with(cfg)
+            wipe.assert_called_once_with(cfg, deadline=160.0)
             run_as.assert_called_once()
             shell_cmd = run_as.call_args.args[1]
             self.assertIn("--disallowedTools", shell_cmd)
@@ -441,9 +444,19 @@ class WorkOneOrchestrationTests(unittest.TestCase):
         real_git = tick.git
         remote_url = "https://github.com/owner/repo.git"
 
-        def local_git(args, cwd, token="", check=True, ident=None):
+        def local_git(
+            args, cwd, token="", check=True, ident=None, timeout=None, deadline=None
+        ):
             rewritten = [bare_repo if a == remote_url else a for a in args]
-            return real_git(rewritten, cwd, token="", check=check, ident=ident)
+            return real_git(
+                rewritten,
+                cwd,
+                token="",
+                check=check,
+                ident=ident,
+                timeout=timeout,
+                deadline=deadline,
+            )
 
         return local_git
 
@@ -489,7 +502,7 @@ class WorkOneOrchestrationTests(unittest.TestCase):
                     report, "send", side_effect=lambda *a, **kw: sent.append(a) or True
                 ),
             ):
-                pr = tick.work_one(cfg, gh, issue, deadline=time.time() + 300)
+                pr = tick.work_one(cfg, gh, issue, deadline=time.monotonic() + 300)
 
             self.assertEqual(pr["number"], 55)
             gh.claim.assert_called_once()
@@ -539,7 +552,7 @@ class WorkOneOrchestrationTests(unittest.TestCase):
                 unittest.mock.patch.object(report, "send", return_value=True),
                 self.assertRaises(tick.Rejected) as ctx,
             ):
-                tick.work_one(cfg, gh, issue, deadline=time.time() + 300)
+                tick.work_one(cfg, gh, issue, deadline=time.monotonic() + 300)
 
             self.assertEqual(ctx.exception.code, "missing_pr_plan")
             gh.open_pr.assert_not_called()
@@ -563,7 +576,7 @@ class WorkOneOrchestrationTests(unittest.TestCase):
                 unittest.mock.patch.object(report, "send", return_value=True),
                 self.assertRaises(tick.Rejected) as ctx,
             ):
-                tick.work_one(cfg, gh, issue, deadline=time.time() + 300)
+                tick.work_one(cfg, gh, issue, deadline=time.monotonic() + 300)
 
             self.assertEqual(ctx.exception.code, "changeset_drifted")
             gh.open_pr.assert_not_called()

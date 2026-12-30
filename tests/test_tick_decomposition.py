@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from lane import config, prbody, reasons, sandbox, status, tick, tree
+from lane import config, deadline, prbody, reasons, sandbox, status, tick, tree
 
 VALID_PLAN = {
     "why": "Decompose oversized orchestration functions into focused helpers.",
@@ -40,11 +40,12 @@ def _make_cfg(workdir: str, **extra):
 
 
 class WorkOneHelpers(unittest.TestCase):
-    def test_time_left_floors_at_30_seconds(self):
-        with unittest.mock.patch.object(tick.time, "time", return_value=1000.0):
-            self.assertEqual(tick._time_left(1120.7), 120)
-            self.assertEqual(tick._time_left(1010.0), 30)
-            self.assertEqual(tick._time_left(900.0), 30)
+    def test_time_left_uses_monotonic_clock_with_zero_floor(self):
+        """_time_left returns monotonic seconds remaining and clamps expired to 0."""
+        with unittest.mock.patch.object(deadline.time, "monotonic", return_value=1000.0):
+            self.assertAlmostEqual(tick._time_left(1120.7), 120.7)
+            self.assertEqual(tick._time_left(1010.0), 10.0)
+            self.assertEqual(tick._time_left(900.0), 0.0)
 
     def test_claim_issue_updates_status_claims_and_reports(self):
         with tempfile.TemporaryDirectory() as d:
@@ -101,7 +102,9 @@ class WorkOneHelpers(unittest.TestCase):
             )
             mock_copy.assert_called_once_with(work, agent_dir)
             mock_run.assert_called_once_with(
-                ["chown", "-R", "lane-agent", agent_dir], check=True
+                ["chown", "-R", "lane-agent", agent_dir],
+                check=True,
+                timeout=tick._CHOWN_TIMEOUT,
             )
             self.assertEqual(status.load(d)["active"]["stage"], "cloning")
 
@@ -120,7 +123,7 @@ class WorkOneHelpers(unittest.TestCase):
             with unittest.mock.patch.object(tick, "heartbeat", side_effect=fake_heartbeat), \
                     unittest.mock.patch.object(tick, "run_agent", return_value="agent output") as mock_run, \
                     unittest.mock.patch.object(tick.report, "send") as send, \
-                    unittest.mock.patch.object(tick.time, "time", return_value=100.0):
+                    unittest.mock.patch.object(deadline.time, "monotonic", return_value=100.0):
                 out = tick._run_agent_phase(cfg, agent_dir, issue, deadline=250.0)
 
             self.assertEqual(out, "agent output")
@@ -163,7 +166,9 @@ class WorkOneHelpers(unittest.TestCase):
                     return_value=["tests/test_a.py", "kitchen/a.py"],
                 ),
                 unittest.mock.patch.object(tick.report, "send") as send,
-                unittest.mock.patch.object(tick.time, "time", return_value=100.0),
+                unittest.mock.patch.object(
+                    deadline.time, "monotonic", return_value=100.0
+                ),
             ):
                 body = tick._verify_and_build_pr_body(
                     cfg, 3, work, agent_dir, plan_text, deadline=600.0
@@ -171,7 +176,14 @@ class WorkOneHelpers(unittest.TestCase):
 
             self.assertFalse(os.path.exists(agent_dir))
             mock_prove.assert_called_once_with(
-                cfg, work, snap, ["kitchen/a.py", "tests/test_a.py"], [], ["tests/test_a.py"], 300
+                cfg,
+                work,
+                snap,
+                ["kitchen/a.py", "tests/test_a.py"],
+                [],
+                ["tests/test_a.py"],
+                tick._CHECK_PHASE_TIMEOUT,
+                deadline=600.0,
             )
             mock_sync.assert_called_once_with(snap, work, ["kitchen/a.py", "tests/test_a.py"], [])
             self.assertEqual([call.args[1] for call in send.call_args_list], ["red", "green"])
@@ -302,7 +314,7 @@ class WorkOneHelpers(unittest.TestCase):
                         "BODY",
                     )
             self.assertEqual(ctx.exception.code, "title_closing_keyword")
-            mock_git.assert_called_once_with(["add", "--all"], work)
+            mock_git.assert_called_once_with(["add", "--all"], work, deadline=None)
 
     def test_work_one_orchestrates_all_phases_in_order(self):
         with tempfile.TemporaryDirectory() as d:
@@ -404,7 +416,9 @@ class WorkOneHelpers(unittest.TestCase):
                     return_value=["tests/test_a.py", "kitchen/a.py"],
                 ),
                 unittest.mock.patch.object(tick.report, "send") as mock_send,
-                unittest.mock.patch.object(tick.time, "time", return_value=100.0),
+                unittest.mock.patch.object(
+                    deadline.time, "monotonic", return_value=100.0
+                ),
             ):
                 changed = tick._snapshot_and_prove_changes(
                     cfg, 51, work, agent_dir, snap, deadline=600.0
@@ -412,7 +426,7 @@ class WorkOneHelpers(unittest.TestCase):
 
             self.assertEqual(changed, expected_changed)
             self.assertFalse(os.path.exists(agent_dir))
-            mock_snap.assert_called_once_with(agent_dir, work, snap)
+            mock_snap.assert_called_once_with(agent_dir, work, snap, deadline=600.0)
             mock_prove.assert_called_once_with(
                 cfg,
                 work,
@@ -420,7 +434,8 @@ class WorkOneHelpers(unittest.TestCase):
                 expected_changed,
                 [],
                 ["tests/test_a.py"],
-                300,
+                tick._CHECK_PHASE_TIMEOUT,
+                deadline=600.0,
             )
             mock_sync.assert_called_once_with(snap, work, expected_changed, [])
             self.assertEqual(

@@ -342,7 +342,9 @@ class OwnershipTransferTests(unittest.TestCase):
                 changed, deleted = tree.snapshot(agent_dir, work, snap)
 
             mock_run.assert_called_once_with(
-                ["chown", "-R", "-h", "0:0", agent_dir], check=True
+                ["chown", "-R", "-h", "0:0", agent_dir],
+                check=True,
+                timeout=tree._CHOWN_TIMEOUT,
             )
             self.assertEqual(stat.S_IMODE(os.stat(agent_dir).st_mode), 0o700)
             self.assertEqual(changed, ["a.txt"])
@@ -415,7 +417,9 @@ class OwnershipTransferTests(unittest.TestCase):
                 self.assertEqual(kind, "chown")
                 self.assertEqual(agent_kind, "as_agent")
                 self.assertEqual(cmd, ["chown", "-R", "lane-agent", tree_dir])
-                self.assertEqual(kwargs, {"check": True})
+                self.assertEqual(
+                    kwargs, {"check": True, "timeout": sandbox._CHOWN_TIMEOUT}
+                )
                 self.assertTrue(offline)
                 self.assertFalse(os.path.exists(tree_dir))
 
@@ -472,6 +476,7 @@ class AgentHomeLifecycleTests(unittest.TestCase):
             mock_run.assert_called_once_with(
                 ["chown", "-R", "-h", "lane-agent:lane-agent", fake_home],
                 check=True,
+                timeout=tick._CHOWN_TIMEOUT,
             )
 
     def test_rebuild_agent_home_skips_missing_login_files(self):
@@ -500,6 +505,7 @@ class AgentHomeLifecycleTests(unittest.TestCase):
             mock_run.assert_called_once_with(
                 ["chown", "-R", "-h", "lane-agent:lane-agent", fake_home],
                 check=True,
+                timeout=tick._CHOWN_TIMEOUT,
             )
 
     def test_wipe_agent_home_noop_when_empty_and_wipes_when_configured(self):
@@ -529,6 +535,7 @@ class AgentHomeLifecycleTests(unittest.TestCase):
             mock_run.assert_called_once_with(
                 ["chown", "-h", "lane-agent:lane-agent", fake_home],
                 check=True,
+                timeout=tick._CHOWN_TIMEOUT,
             )
 
 

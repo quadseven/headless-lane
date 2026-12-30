@@ -12,11 +12,13 @@ import shutil
 import stat
 import subprocess
 
+from . import deadline as deadline_mod
 from .errors import Rejected
 from .gitops import git
 
 _SNAP_DIR_MODE = 0o700
 _DIFF_CHUNK_SIZE = 64 * 1024
+_CHOWN_TIMEOUT = 30
 
 
 def tree_copy(src, dst):
@@ -103,14 +105,15 @@ def _check_agent_file(root, rel_root, name, work, eq_fn):
     return rel, _is_agent_file_changed(full, st, work, rel, eq_fn)
 
 
-def diff_trees(agent_dir, work, *, files_equal=None, git_fn=None):
+def diff_trees(
+    agent_dir, work, *, files_equal=None, git_fn=None, deadline: float | None = None
+):
     """(changed or new files, deleted files) of the agent's copy against the clone.
 
     Refuses symlinks, special files and anything named .git, so nothing the
     agent leaves behind can steer the lane's own git.
     """
     eq_fn = _files_equal if files_equal is None else files_equal
-    git_run = git if git_fn is None else git_fn
     changed, seen = [], set()
     for root, dirs, files in os.walk(agent_dir):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
@@ -124,7 +127,15 @@ def diff_trees(agent_dir, work, *, files_equal=None, git_fn=None):
             seen.add(rel)
             if is_changed:
                 changed.append(rel)
-    tracked = [f for f in git_run(["ls-files", "-z"], work).split("\0") if f]
+    if git_fn is None:
+        raw_tracked = (
+            git(["ls-files", "-z"], work)
+            if deadline is None
+            else git(["ls-files", "-z"], work, deadline=deadline)
+        )
+    else:
+        raw_tracked = git_fn(["ls-files", "-z"], work)
+    tracked = [f for f in raw_tracked.split("\0") if f]
     deleted = [f for f in tracked if f not in seen]
     return sorted(changed), sorted(deleted)
 
@@ -149,18 +160,21 @@ def _stage_changed_file(agent_dir, real_agent, snap, rel):
     dst.write_bytes(_read_nofollow(os.path.join(agent_dir, rel)))
 
 
-def snapshot(agent_dir, work, snap, *, diff_fn=None):
+def snapshot(agent_dir, work, snap, *, diff_fn=None, deadline: float | None = None):
     """Copy the agent's changes into root-owned staging once its processes are gone.
 
     Everything after this reads the snapshot, never the agent's live copy.
     """
     # Take the copy away from the agent user before reading a byte of it.
     if os.geteuid() == 0:
+        chown_timeout = deadline_mod.require_budget(deadline, _CHOWN_TIMEOUT, "chown")
         chown_cmd = ["chown", "-R", "-h", "0:0", agent_dir]
-        subprocess.run(chown_cmd, check=True)  # noqa: S603, RUF100
+        subprocess.run(chown_cmd, check=True, timeout=chown_timeout)
     os.chmod(agent_dir, _SNAP_DIR_MODE)
-    diff = diff_trees if diff_fn is None else diff_fn
-    changed, deleted = diff(agent_dir, work)
+    if diff_fn is None:
+        changed, deleted = diff_trees(agent_dir, work, deadline=deadline)
+    else:
+        changed, deleted = diff_fn(agent_dir, work)
     shutil.rmtree(snap, ignore_errors=True)
     os.makedirs(snap, mode=_SNAP_DIR_MODE)
     real_agent = os.path.realpath(agent_dir)

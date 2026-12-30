@@ -263,7 +263,12 @@ class ReadNofollowAndSnapshotTests(unittest.TestCase):
             self.assertEqual(snap_mode & 0o077, 0)
             self.assertEqual(
                 chown_calls,
-                [(["chown", "-R", "-h", "0:0", agent], {"check": True})],
+                [
+                    (
+                        ["chown", "-R", "-h", "0:0", agent],
+                        {"check": True, "timeout": tree._CHOWN_TIMEOUT},
+                    )
+                ],
             )
 
     def test_snapshot_skips_chown_when_non_root_and_honors_diff_fn(self):
