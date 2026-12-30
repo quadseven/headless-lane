@@ -202,9 +202,13 @@ def run_agent(cfg, agent_dir, issue, timeout):
             stdin=prompt,
         )
         keep_refreshed_login(cfg)
-    finally:
-        # the checks that follow run agent code; no login on disk for them
-        wipe_agent_home(cfg, deadline=deadline)
+    except BaseException:
+        # The first error keeps its name; the files go before the bounded chown.
+        with contextlib.suppress(Rejected, subprocess.TimeoutExpired):
+            wipe_agent_home(cfg, deadline=deadline)
+        raise
+    # the checks that follow run agent code; no login on disk for them
+    wipe_agent_home(cfg, deadline=deadline)
     if out.returncode != 0:
         print((out.stderr or out.stdout)[-1500:], file=sys.stderr)
         raise Rejected(f"agent exited {out.returncode} (log kept on the lane)", code="agent_nonzero_exit")

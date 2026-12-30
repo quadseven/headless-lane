@@ -382,6 +382,40 @@ class RemainingTimeIsSharedTests(unittest.TestCase):
         self.assertEqual(reasons.classify_error(err)[0], "timeout")
         self.assertEqual(limits, [20.0, 5.0])
 
+    def test_the_wipe_does_not_cover_the_first_error(self):
+        """Processes that would not die are reported as such, not as a timeout."""
+        clock = [100.0]
+
+        def chown(cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def agent(*_args, **_kwargs):
+            clock[0] = 120.0
+            raise Rejected("would not die", code="agent_processes_stuck")
+
+        with tempfile.TemporaryDirectory() as d:
+            home, err = self._run_agent_with_login(d, clock, chown=chown, agent=agent)
+            self.assertEqual(list(home.iterdir()), [])
+        self.assertEqual(reasons.classify_error(err)[0], "agent_processes_stuck")
+
+    def test_a_wipe_that_times_out_by_itself_is_reported(self):
+        """With no error before it, the wipe's own timeout is the reason."""
+        clock, limits = [100.0], []
+
+        def chown(cmd, **kwargs):
+            limits.append(kwargs["timeout"])
+            if len(limits) == 2:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        done = subprocess.CompletedProcess(["agent"], 0, stdout="ok", stderr="")
+        agent = mock.Mock(side_effect=[done])
+        with tempfile.TemporaryDirectory() as d:
+            home, err = self._run_agent_with_login(d, clock, chown=chown, agent=agent)
+            self.assertEqual(list(home.iterdir()), [])
+        agent.assert_called_once()
+        self.assertEqual(reasons.classify_error(err)[0], "timeout")
+
     def test_check_phase_gives_the_run_what_the_chown_left(self):
         """A slow chown does not let the check run past the tick's deadline."""
         clock = [100.0]
