@@ -187,9 +187,11 @@ def _pooled_https_request(
             conn.request(method, target, body=data, headers=req_headers)
             resp = conn.getresponse()
             raw = resp.read()
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as err:
             evict(key, conn)
-            if reused and can_retry_stale:
+            # A timeout has used up its time; only a stale connection is retried.
+            timed_out = isinstance(err, TimeoutError)
+            if reused and can_retry_stale and not timed_out:
                 continue
             raise
         return _complete_pooled_response(resp, raw, key, conn, evict, pool=pool)

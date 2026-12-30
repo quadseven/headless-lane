@@ -72,7 +72,10 @@ _PREFIX_SKIP_REASONS = (
 
 def classify_error(err: BaseException) -> tuple[str, str]:
     """Map an exception to an allowlisted (reason_code, safe_summary) pair."""
-    if isinstance(err, (subprocess.TimeoutExpired, TimeoutError)):
+    # urllib wraps a connect timeout in URLError and keeps it as the reason.
+    cause = getattr(err, "reason", None)
+    timeouts = (subprocess.TimeoutExpired, TimeoutError)
+    if isinstance(err, timeouts) or isinstance(cause, TimeoutError):
         return "timeout", FAILURE_REASONS["timeout"]
     code = getattr(err, "code", None)
     if isinstance(code, str) and code in FAILURE_REASONS:

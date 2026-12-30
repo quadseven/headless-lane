@@ -9,6 +9,8 @@ import tempfile
 import threading
 import types
 import unittest
+import urllib.error
+import urllib.parse
 from unittest import mock
 
 from lane import (
@@ -288,6 +290,148 @@ class ProveRedGreenBudgetTests(unittest.TestCase):
                 )
             self.assertEqual(green_ctx.exception.code, "timeout")
             self.assertEqual(calls, [10.0])
+
+
+class RemainingTimeIsSharedTests(unittest.TestCase):
+    """A step that follows another gets only what the first one left."""
+
+    def test_agent_home_chown_and_agent_share_one_budget(self):
+        """The home chown is capped by the budget; the agent gets the rest."""
+        clock = [100.0]
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d, LANE_AGENT_USER="lane-agent")
+            chowns = []
+
+            def slow_chown(cmd, **kwargs):
+                chowns.append(kwargs["timeout"])
+                clock[0] += 8.0
+                return subprocess.CompletedProcess(cmd, 0)
+
+            done = subprocess.CompletedProcess(["agent"], 0, stdout="ok", stderr="")
+            with (
+                mock.patch.object(
+                    deadline.time, "monotonic", side_effect=lambda: clock[0]
+                ),
+                mock.patch.object(
+                    tick.os.path, "expanduser", return_value=os.path.join(d, "home")
+                ),
+                mock.patch.object(tick.subprocess, "run", side_effect=slow_chown),
+                mock.patch.object(tick, "keep_refreshed_login"),
+                mock.patch.object(tick, "wipe_agent_home"),
+                mock.patch.object(sandbox, "as_agent", return_value=done) as run_as,
+            ):
+                tick.run_agent(cfg, d, {"number": 1, "title": "t", "body": "b"}, 20.0)
+        self.assertEqual(chowns, [20.0])
+        self.assertEqual(run_as.call_args.args[3], 12.0)
+
+    def _run_agent_with_login(self, d, clock, *, chown, agent):
+        """Run run_agent over a real home that gets a login; return home and error."""
+        cfg = _make_cfg(d, LANE_AGENT_USER="lane-agent")
+        login = pathlib.Path(cfg.login_template, tick.LOGIN_FILES[0])
+        login.parent.mkdir(parents=True, exist_ok=True)
+        login.write_text("{}", encoding="utf-8")
+        home = pathlib.Path(d, "home")
+        with (
+            mock.patch.object(deadline.time, "monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(tick.os.path, "expanduser", return_value=str(home)),
+            mock.patch.object(tick.subprocess, "run", side_effect=chown),
+            mock.patch.object(tick, "keep_refreshed_login"),
+            mock.patch.object(sandbox, "as_agent", side_effect=agent),
+            self.assertRaises((Rejected, subprocess.TimeoutExpired)) as caught,
+        ):
+            tick.run_agent(cfg, d, {"number": 1, "title": "t", "body": "b"}, 20.0)
+        return home, caught.exception
+
+    def test_home_is_wiped_when_the_agent_runs_into_its_limit(self):
+        """The wipe runs on this way out too, and the reason stays timeout."""
+        clock, seen, limits = [100.0], [], []
+
+        def chown(cmd, **kwargs):
+            limits.append(kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with tempfile.TemporaryDirectory() as d:
+
+            def agent(*_args, **_kwargs):
+                seen.append((pathlib.Path(d, "home") / tick.LOGIN_FILES[0]).is_file())
+                clock[0] = 120.0
+                raise subprocess.TimeoutExpired(["agent"], 20.0)
+
+            home, err = self._run_agent_with_login(d, clock, chown=chown, agent=agent)
+            self.assertEqual(seen, [True])
+            self.assertEqual(list(home.iterdir()), [])
+        self.assertEqual(reasons.classify_error(err)[0], "timeout")
+        self.assertEqual(limits, [20.0])
+
+    def test_home_is_wiped_when_its_first_chown_runs_into_its_limit(self):
+        """A chown that times out leaves no login, and the agent never starts."""
+        clock, limits = [100.0], []
+
+        def chown(cmd, **kwargs):
+            limits.append(kwargs["timeout"])
+            if len(limits) == 1:
+                clock[0] = 115.0
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0)
+
+        agent = mock.Mock()
+        with tempfile.TemporaryDirectory() as d:
+            home, err = self._run_agent_with_login(d, clock, chown=chown, agent=agent)
+            self.assertEqual(list(home.iterdir()), [])
+        agent.assert_not_called()
+        self.assertEqual(reasons.classify_error(err)[0], "timeout")
+        self.assertEqual(limits, [20.0, 5.0])
+
+    def test_check_phase_gives_the_run_what_the_chown_left(self):
+        """A slow chown does not let the check run past the tick's deadline."""
+        clock = [100.0]
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _make_cfg(d, LANE_AGENT_USER="lane-agent")
+            chowns, runs = [], []
+
+            def slow_chown(cmd, **kwargs):
+                chowns.append(kwargs["timeout"])
+                clock[0] += 9.0
+                return subprocess.CompletedProcess(cmd, 0)
+
+            def run_as(_cfg, _cmd, _cwd, timeout, offline=False):
+                runs.append((timeout, offline))
+                return subprocess.CompletedProcess(["check"], 0)
+
+            with (
+                mock.patch.object(
+                    deadline.time, "monotonic", side_effect=lambda: clock[0]
+                ),
+                mock.patch.object(sandbox.tree, "tree_copy"),
+                mock.patch.object(sandbox.tree, "apply_changes"),
+                mock.patch.object(sandbox.subprocess, "run", side_effect=slow_chown),
+            ):
+                sandbox._run_check_phase(
+                    cfg, d, d, [], [], 25.0, run_as, deadline=125.0
+                )
+        self.assertEqual(chowns, [25.0])
+        self.assertEqual(runs, [(16.0, True)])
+
+    def test_a_timed_out_get_on_a_reused_connection_is_not_sent_again(self):
+        """Only a stale connection is retried; a timeout has used up its time."""
+        conn = mock.Mock()
+        conn.getresponse.side_effect = TimeoutError("timed out")
+        acquire = mock.Mock(return_value=(conn, True))
+        evict = mock.Mock()
+        parsed = urllib.parse.urlsplit("https://api.example/resource")
+        with self.assertRaises(TimeoutError):
+            http_pool._pooled_https_request(
+                "GET", parsed, {}, None, 5.0, acquire_conn=acquire, evict_conn=evict
+            )
+        acquire.assert_called_once_with("api.example", 443, 5.0)
+        evict.assert_called_once_with(("api.example", 443), conn)
+
+    def test_a_connect_timeout_behind_a_proxy_is_reported_as_timeout(self):
+        """urllib wraps a connect timeout in URLError; the reason stays timeout."""
+        wrapped = urllib.error.URLError(TimeoutError("timed out"))
+        self.assertEqual(reasons.classify_error(wrapped)[0], "timeout")
+        refused = urllib.error.URLError(ConnectionRefusedError("refused"))
+        self.assertEqual(reasons.classify_error(refused)[0], "internal_error")
 
 
 class PostCheckAndHoldDeadlineTests(unittest.TestCase):

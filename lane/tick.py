@@ -106,7 +106,7 @@ def assert_no_secrets(cfg, blobs):
             raise Rejected("a credential-shaped string would be published (" + name + ")", code="secret_detected")
 
 
-def rebuild_agent_home(cfg):
+def rebuild_agent_home(cfg, deadline: float | None = None):
     """A fresh, empty home for every ticket, plus only the Claude login.
 
     Nothing a previous ticket wrote (settings, hooks, MCP config, shell rc,
@@ -127,11 +127,16 @@ def rebuild_agent_home(cfg):
     subprocess.run(
         ["chown", "-R", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home],
         check=True,
-        timeout=_CHOWN_TIMEOUT,
+        timeout=deadline_mod.require_budget(deadline, _CHOWN_TIMEOUT, "chown"),
     )
 
 
-def wipe_agent_home(cfg):
+def wipe_agent_home(cfg, deadline: float | None = None):
+    """Leave the agent user an empty home.
+
+    The files go first, whatever time is left; only the chown of the empty
+    directory is bounded by ``deadline``. The next ticket makes the home anew.
+    """
     if not cfg.agent_user:
         return
     home = os.path.expanduser("~" + cfg.agent_user)
@@ -140,7 +145,7 @@ def wipe_agent_home(cfg):
     subprocess.run(
         ["chown", "-h", f"{cfg.agent_user}:{cfg.agent_user}", home],
         check=True,
-        timeout=_CHOWN_TIMEOUT,
+        timeout=deadline_mod.require_budget(deadline, _CHOWN_TIMEOUT, "chown"),
     )
 
 
@@ -182,20 +187,24 @@ def keep_refreshed_login(cfg):
 
 
 def run_agent(cfg, agent_dir, issue, timeout):
-    rebuild_agent_home(cfg)
+    deadline = deadline_mod.make_deadline(timeout)
     prompt = PROMPT.format(number=issue["number"], title=visible(issue["title"])[:200],
                            body=visible(issue.get("body"))[:4000], check=cfg.check_cmd)
     home = os.path.expanduser("~" + cfg.agent_user) if cfg.agent_user else os.path.expanduser("~")
     deny = ",".join(f"'{t}(/{home}/**)'" for t in ("Read", "Edit", "Write", "Glob", "Grep"))
-    out = sandbox.as_agent(
-        cfg,
-        "exec " + cfg.agent_cmd + " --disallowedTools " + deny,
-        agent_dir,
-        timeout,
-        stdin=prompt,
-    )
-    keep_refreshed_login(cfg)
-    wipe_agent_home(cfg)  # the checks that follow run agent code; no login on disk for them
+    try:
+        rebuild_agent_home(cfg, deadline=deadline)
+        out = sandbox.as_agent(
+            cfg,
+            "exec " + cfg.agent_cmd + " --disallowedTools " + deny,
+            agent_dir,
+            deadline_mod.require_budget(deadline, operation="agent"),
+            stdin=prompt,
+        )
+        keep_refreshed_login(cfg)
+    finally:
+        # the checks that follow run agent code; no login on disk for them
+        wipe_agent_home(cfg, deadline=deadline)
     if out.returncode != 0:
         print((out.stderr or out.stdout)[-1500:], file=sys.stderr)
         raise Rejected(f"agent exited {out.returncode} (log kept on the lane)", code="agent_nonzero_exit")

@@ -189,22 +189,30 @@ def reap_agent(cfg):
 # -- red/green proof orchestration --------------------------------------------
 
 
-def _run_check_phase(cfg, work, snap, files, gone, timeout, run_as):
-    """Run one check phase in a fresh opaque throwaway copy of the repo."""
+def _run_check_phase(
+    cfg, work, snap, files, gone, timeout, run_as, *, deadline: float | None = None
+):
+    """Run one check phase in a fresh opaque throwaway copy of the repo.
+
+    With a ``deadline``, the chown and the check each read the time left.
+    """
     check_dir = os.path.join(cfg.sandbox, f"check-{secrets.token_hex(12)}")
     tree.tree_copy(work, check_dir)
     try:
         tree.apply_changes(snap, check_dir, files, gone)
         if cfg.agent_user:
             chown_cmd = ["chown", "-R", cfg.agent_user, check_dir]
-            chown_timeout = min(_CHOWN_TIMEOUT, timeout)
+            chown_timeout = deadline_mod.require_budget(
+                deadline, min(_CHOWN_TIMEOUT, timeout), "chown"
+            )
             subprocess.run(chown_cmd, check=True, timeout=chown_timeout)
         check = (
             "export HOME=$(mktemp -d) PYTHONNOUSERSITE=1 "
             "PYTHONDONTWRITEBYTECODE=1 PYTHONSAFEPATH=1; "
             + cfg.check_cmd
         )
-        return run_as(cfg, check, check_dir, timeout, offline=True)
+        check_timeout = deadline_mod.require_budget(deadline, timeout, "check")
+        return run_as(cfg, check, check_dir, check_timeout, offline=True)
     finally:
         shutil.rmtree(check_dir, ignore_errors=True)
 
@@ -238,14 +246,28 @@ def prove_red_green(
 
     red_timeout = deadline_mod.require_budget(deadline, timeout, "red check")
     red = _run_check_phase(
-        cfg, work, snap, red_changed, red_deleted, red_timeout, run_as
+        cfg,
+        work,
+        snap,
+        red_changed,
+        red_deleted,
+        red_timeout,
+        run_as,
+        deadline=deadline,
     )
     red_res = parse_unittest_result(red.stderr)
     _validate_red_result(red, red_res)
 
     green_timeout = deadline_mod.require_budget(deadline, timeout, "green check")
     green = _run_check_phase(
-        cfg, work, snap, changed, deleted, green_timeout, run_as
+        cfg,
+        work,
+        snap,
+        changed,
+        deleted,
+        green_timeout,
+        run_as,
+        deadline=deadline,
     )
     green_res = parse_unittest_result(green.stderr)
     _validate_green_result(green, green_res, red_res)

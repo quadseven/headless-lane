@@ -96,12 +96,15 @@ class RunAgentTests(unittest.TestCase):
                     sandbox, "as_agent", return_value=completed
                 ) as run_as,
             ):
-                result = tick.run_agent(cfg, agent_dir, issue, timeout=60)
+                with unittest.mock.patch.object(
+                    tick.deadline_mod.time, "monotonic", return_value=100.0
+                ):
+                    result = tick.run_agent(cfg, agent_dir, issue, timeout=60)
 
             self.assertEqual(result, "agent final answer")
-            rebuild.assert_called_once_with(cfg)
+            rebuild.assert_called_once_with(cfg, deadline=160.0)
             keep_login.assert_called_once_with(cfg)
-            wipe.assert_called_once_with(cfg)
+            wipe.assert_called_once_with(cfg, deadline=160.0)
             run_as.assert_called_once()
             shell_cmd = run_as.call_args.args[1]
             self.assertIn("--disallowedTools", shell_cmd)
